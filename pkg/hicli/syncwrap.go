@@ -55,7 +55,9 @@ func (h *hiSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, 
 			})
 		}
 		var err error
-		if hasEncrypted {
+		if hasEncrypted || c.SingleConnectionDB {
+			// With a single database connection the lock must come before the
+			// transaction even without encrypted events; see SingleConnectionDB.
 			err = c.withEventDecryptionLock(ctx, "", false, doProcessTxn)
 		} else {
 			err = doProcessTxn(ctx)
