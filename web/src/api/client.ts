@@ -45,6 +45,10 @@ import {
 	UserID,
 	UserProfile,
 } from "./types"
+import WasmClient from "./wasmclient.ts"
+
+export const HAD_ACCOUNT_KEY = "gomuks_wasm_had_account"
+export const DATA_LOST_KEY = "gomuks_wasm_data_lost"
 
 export default class Client {
 	readonly state = new CachedEventDispatcher<ClientState>()
@@ -93,7 +97,43 @@ export default class Client {
 					avatar_url: state.avatar_url,
 				})
 			}
+			this.#trackLocalDataLoss(state)
 		})
+	}
+
+	#loggingOut = false
+
+	// In the wasm build the browser can evict the database. When the backend
+	// then reports "not logged in" although this browser had an account,
+	// drop the stale room list cache and leave a note for the login screen.
+	#trackLocalDataLoss(state: ClientState) {
+		if (!(this.rpc instanceof WasmClient)) {
+			return
+		}
+		try {
+			if (state.is_logged_in) {
+				localStorage.setItem(HAD_ACCOUNT_KEY, "true")
+			} else if (!this.#loggingOut && state.is_initialized) {
+				const hadAccount = localStorage.getItem(HAD_ACCOUNT_KEY) === "true"
+				localStorage.removeItem(HAD_ACCOUNT_KEY)
+				if (hadAccount) {
+					console.warn("Backend has no account but this browser had one before: local data was lost")
+					localStorage.setItem(DATA_LOST_KEY, "true")
+					this.store.clear()
+					this.store.deleteCache().catch(err => console.warn("Failed to delete state cache", err))
+				}
+			}
+		} catch (err) {
+			console.warn("Failed to track local data loss", err)
+		}
+	}
+
+	// The IndexedDB room list cache is used in low bandwidth SSE mode and in
+	// the wasm build, where it lets the backend send a catchup sync instead
+	// of a full one.
+	#shouldLoadCache(): boolean {
+		return (this.store.preferences.low_bandwidth && this.rpc instanceof SSEClient)
+			|| this.rpc instanceof WasmClient
 	}
 
 	async #reallyStart(signal: AbortSignal) {
@@ -104,7 +144,7 @@ export default class Client {
 			return
 		}
 		console.log("Successfully authenticated, connecting to websocket")
-		if (this.store.preferences.low_bandwidth && this.rpc instanceof SSEClient) {
+		if (this.#shouldLoadCache()) {
 			await this.store.loadCache(signal)
 		}
 		if (signal.aborted) {
@@ -160,7 +200,7 @@ export default class Client {
 					return
 				}
 				console.log("Successfully authenticated, connecting to websocket")
-				if (this.store.preferences.low_bandwidth && this.rpc instanceof SSEClient) {
+				if (this.#shouldLoadCache()) {
 					await this.store.loadCache(signal)
 				}
 				if (signal.aborted) {
@@ -211,6 +251,10 @@ export default class Client {
 			console.log("Notification permission:", permission)
 			if (evt) {
 				window.alert(`Notification permission: ${permission}`)
+			}
+			if (permission === "granted" && this.rpc instanceof WasmClient) {
+				// Chrome grants persistent storage to origins with notification permission.
+				this.rpc.requestPersistentStorage().catch(err => console.warn("Persistent storage request failed", err))
 			}
 		})
 	}
@@ -355,6 +399,9 @@ export default class Client {
 		} else if (ev.command === "init_complete") {
 			this.initComplete.emit(true)
 			this.store.stateCache?.tryFlush()
+			if (this.#shouldLoadCache()) {
+				this.#fetchMissingPreviews()
+			}
 		} else if (ev.command === "sync_complete") {
 			this.store.applySync(ev.data)
 		} else if (ev.command === "events_decrypted") {
@@ -366,6 +413,34 @@ export default class Client {
 		} else if (ev.command === "typing") {
 			this.store.applyTyping(ev.data)
 		}
+	}
+
+	// Rooms restored from the IndexedDB cache can have a preview event rowid without
+	// the event itself. Fetch those events from the backend so the room list preview
+	// doesn't stay empty until the next message in the room.
+	#fetchMissingPreviews() {
+		const rooms = this.store.findRoomsWithMissingPreview()
+		if (!rooms.length) {
+			return
+		}
+		console.log("Fetching missing room list previews for", rooms.length, "rooms")
+		Promise.all(rooms.map(room => {
+			const rowID = room.meta.current.preview_event_rowid
+			if (room.requestedEventRowIDs.has(rowID)) {
+				return null
+			}
+			room.requestedEventRowIDs.add(rowID)
+			return this.rpc.getEventByRowID(rowID).then(
+				evt => {
+					room.applyEvent(evt, false)
+					return room.roomID
+				},
+				err => {
+					console.warn(`Failed to fetch preview event ${rowID} for ${room.roomID}`, err)
+					return null
+				},
+			)
+		})).then(roomIDs => this.store.updateRoomListPreviews(roomIDs.filter(id => id !== null)))
 	}
 
 	requestMemberEvent(room: RoomStateStore | RoomID | undefined, userID: UserID) {
@@ -779,8 +854,26 @@ export default class Client {
 	}
 
 	async logout() {
-		await this.rpc.logout()
+		this.#loggingOut = true
+		// The wasm backend reloads the page once it has wiped its own data.
+		// Hold that reload until the room list cache is gone as well.
+		const releaseReload = this.rpc instanceof WasmClient ? this.rpc.holdReload() : undefined
+		try {
+			await this.rpc.logout()
+		} catch (err) {
+			releaseReload?.()
+			throw err
+		} finally {
+			this.#loggingOut = false
+		}
 		this.clearState()
 		localStorage.clear()
+		if (releaseReload) {
+			// The cached room list belongs to the account that just logged out.
+			// Deleting the IndexedDB database blocks while another tab has it
+			// open, so don't let that hold the reload forever.
+			const deleted = this.store.deleteCache().catch(err => console.warn("Failed to delete state cache", err))
+			releaseReload(Promise.race([deleted, new Promise(resolve => setTimeout(resolve, 3000))]))
+		}
 	}
 }

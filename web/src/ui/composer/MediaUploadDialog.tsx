@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import React, { JSX, use, useEffect, useRef, useState } from "react"
 import type { MediaEncodingOptions } from "@/api/types"
+import ClientContext from "@/ui/ClientContext.ts"
 import { ModalCloseContext } from "@/ui/modal"
 import { isMobileDevice } from "@/util/ismobile.ts"
 import "./MediaUploadDialog.css"
@@ -56,6 +57,9 @@ interface dimensions {
 const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }: MediaUploadDialogProps) => {
 	const videoRef = useRef<HTMLVideoElement>(null)
 	const [name, setName] = useState(file.name)
+	// Transcoding needs ffmpeg, which only the server build has. Targets that
+	// need it are left out rather than offered and then ignored.
+	const canTranscode = !use(ClientContext)!.rpc.rpcMediaUpload
 	const needsVoiceReenc = isVoice && file.type !== voiceMimeType
 	const initialReencTarget = nonEncodableSources.includes(file.type)
 		? "image/jpeg"
@@ -100,9 +104,12 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 		previewContent = <video controls onLoadedMetadata={videoMetaLoaded} ref={videoRef}>
 			<source src={blobURL} type={file.type} />
 		</video>
-		reencTargets = videoReencTargets
+		reencTargets = canTranscode ? videoReencTargets : null
 	} else if (file.type.startsWith("audio/")) {
-		reencTargets = isVoice ? voiceReencTargets : audioReencTargets
+		// A voice recording only needs repackaging, which both builds can do,
+		// and ogg/opus is the only target offered for it anyway. Converting
+		// some other audio file needs an encoder.
+		reencTargets = isVoice ? voiceReencTargets : canTranscode ? audioReencTargets : null
 		previewContent = <audio controls>
 			<source src={blobURL} type={file.type} />
 		</audio>

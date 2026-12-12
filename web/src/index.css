@@ -369,11 +369,17 @@ div.connection-error-wrapper {
 		border: 2px solid var(--error-color);
 		border-radius: .5rem;
 		margin-top: 2rem;
+		margin-inline: 1rem;
 		padding: 1rem;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
 		gap: 1rem;
+		/* The wasm build puts the backend's last log lines in the message. */
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		max-height: 80vh;
+		overflow-y: auto;
 	}
 }
 
@@ -407,4 +413,34 @@ a {
 
 .bidi-isolate {
 	unicode-bidi: isolate;
+}
+
+div.storage-warning {
+	position: fixed;
+	bottom: 0;
+	left: 0;
+	right: 0;
+	z-index: 90;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 1rem;
+	padding: .5rem 1rem;
+	background-color: var(--background-color);
+	border-top: 2px solid var(--error-color);
+	font-size: .9rem;
+
+	> button {
+		flex-shrink: 0;
+	}
+}
+
+div.data-lost-notice {
+	max-width: 30rem;
+	margin: 0 auto 1rem;
+	padding: .75rem 1rem;
+	border: 2px solid var(--error-color);
+	border-radius: .5rem;
+	background-color: var(--background-color);
+	font-size: .9rem;
 }
