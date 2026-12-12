@@ -18,6 +18,8 @@ import (
 	"maunium.net/go/mautrix/crypto"
 	"maunium.net/go/mautrix/crypto/backup"
 	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/gomuks/pkg/hicli/jsoncmd"
 )
 
 func (h *HiClient) uploadKeysToBackup(ctx context.Context) {
@@ -113,18 +115,7 @@ func (h *HiClient) uploadKeyBackupBatch(ctx context.Context, version id.KeyBacku
 	return err
 }
 
-type KeyBackupRestoreProgress struct {
-	CurrentRoomID id.RoomID `json:"current_room_id"`
-	Stage         string    `json:"stage"`
-
-	Decrypted        int `json:"decrypted"`
-	DecryptionFailed int `json:"decryption_failed"`
-	ImportFailed     int `json:"import_failed"`
-	Saved            int `json:"saved"`
-	PostProcessed    int `json:"post_processed"`
-
-	Total int `json:"total"`
-}
+type KeyBackupRestoreProgress = jsoncmd.KeyBackupRestoreProgress
 
 type keyBackupEntry struct {
 	RoomID    id.RoomID

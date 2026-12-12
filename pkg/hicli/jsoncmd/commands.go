@@ -125,9 +125,13 @@ const (
 	ReqDownloadMedia           Name = "download_media"
 	ReqGetURLPreview           Name = "get_url_preview"
 	ReqExportKeys              Name = "export_keys"
+	ReqImportKeys              Name = "import_keys"
 	ReqPauseSync               Name = "pause_sync"
 	ReqResumeSync              Name = "resume_sync"
 	ReqResetNetworkConnections Name = "reset_network_connections"
+	// ReqRestoreKeyBackup is handled by the wasm build only; the native
+	// server exposes the same operation as a server-sent events HTTP endpoint.
+	ReqRestoreKeyBackup Name = "restore_key_backup"
 
 	RespError   Name = "error"
 	RespSuccess Name = "response"
@@ -144,6 +148,8 @@ const (
 	EventImageAuthToken  Name = "image_auth_token"
 	EventInitComplete    Name = "init_complete"
 	EventRunID           Name = "run_id"
+
+	EventKeyBackupRestoreProgress Name = "key_backup_restore_progress"
 )
 
 // Frontend -> backend request specs
@@ -376,10 +382,10 @@ var (
 	DownloadMedia = &CommandSpec[*DownloadMediaParams, *DownloadMediaResponse]{Name: ReqDownloadMedia}
 	// GetURLPreview generates a URL preview for the given URL. This should be used
 	// when sending a message to attach bundled URL previews, not when receiving messages.
-	// This is only available in the C FFI. HTTP clients must use the /url_preview API.
+	// Only available in the C FFI and the wasm build. HTTP clients must use the /url_preview API.
 	GetURLPreview = &CommandSpec[*GetURLPreviewParams, *event.BeeperLinkPreview]{Name: ReqGetURLPreview}
 	// ExportKeys exports megolm room keys and returns the exported file as a string.
-	// This is only available in the C FFI. HTTP clients must use the /keys/export API.
+	// Only available in the C FFI and the wasm build. HTTP clients must use the /keys/export API.
 	ExportKeys = &CommandSpec[*ExportKeysParams, string]{Name: ReqExportKeys}
 	// PauseSync pauses the sync loop. This is only available in the C FFI.
 	PauseSync = &CommandSpecWithoutData{Name: ReqPauseSync}
@@ -389,6 +395,14 @@ var (
 	// Clients should call this after OS-level network change events to ensure connections don't get stuck.
 	// The resettable_network flag in the config must be set to true for this to work.
 	ResetNetworkConnections = &CommandSpecWithoutData{Name: ReqResetNetworkConnections}
+	// ImportKeys imports megolm room keys from the contents of an export file.
+	// Only available in the wasm build. HTTP clients must use the /keys/import API.
+	ImportKeys = &CommandSpec[*ImportKeysParams, *ImportKeysResponse]{Name: ReqImportKeys}
+	// RestoreKeyBackup fetches megolm room keys from the server-side key backup and stores them locally.
+	// Progress is reported with `key_backup_restore_progress` events carrying the request ID; the response
+	// contains the final progress. Only available in the wasm build; the server exposes the same operation
+	// as an HTTP endpoint (`/_gomuks/keys/restorebackup`).
+	RestoreKeyBackup = &CommandSpec[*RestoreKeyBackupParams, *KeyBackupRestoreProgress]{Name: ReqRestoreKeyBackup}
 )
 
 // Backend -> frontend event specs
@@ -409,6 +423,8 @@ var (
 	SpecClientState = &EventSpec[*ClientState]{Name: EventClientState}
 	// SpecInitComplete is emitted after all post-connect payloads have been dispatched.
 	SpecInitComplete = &EventSpec[InitComplete]{Name: EventInitComplete}
+	// SpecKeyBackupRestoreProgress is emitted while a `restore_key_backup` request is running.
+	SpecKeyBackupRestoreProgress = &EventSpec[*KeyBackupRestoreProgress]{Name: EventKeyBackupRestoreProgress}
 )
 
 // Websocket-specific backend -> frontend event specs
@@ -504,11 +520,14 @@ var AllNames = []Name{
 	ReqPauseSync,
 	ReqResumeSync,
 	ReqResetNetworkConnections,
+	ReqImportKeys,
+	ReqRestoreKeyBackup,
 	RespError,
 	RespSuccess,
 	ReqPing,
 	RespPong,
 	EventSyncComplete,
+	EventKeyBackupRestoreProgress,
 	EventSyncStatus,
 	EventEventsDecrypted,
 	EventTyping,

@@ -119,6 +119,16 @@ func (me *MediaError) backoff() time.Duration {
 	return min(time.Duration(2<<me.Attempts)*time.Second, MaxMediaBackoff)
 }
 
+// NextRetry is when the backoff expires and a download may be attempted
+// again. The server build sends it to clients as a Cache-Control max-age;
+// the wasm build carries it to its media cache the same way.
+func (me *MediaError) NextRetry() time.Time {
+	if me == nil {
+		return time.Time{}
+	}
+	return me.ReceivedAt.Add(me.backoff())
+}
+
 func (me *MediaError) UseCache() bool {
 	return me != nil && time.Since(me.ReceivedAt.Time) < me.backoff()
 }
@@ -198,10 +208,16 @@ func (m *Media) ToHeaders(h http.Header, thumbnail bool) {
 		}
 		h.Set("Content-Disposition", mime.FormatMediaType(m.ContentDisposition(), map[string]string{"filename": m.FileName}))
 	}
-	h.Set("Content-Security-Policy", "sandbox; default-src 'none'; script-src 'none'; media-src 'self';")
+	h.Set("Content-Security-Policy", MediaContentSecurityPolicy)
 	h.Set("Cache-Control", "max-age=2592000, immutable")
 	h.Set("ETag", m.ETag(thumbnail))
 }
+
+// MediaContentSecurityPolicy keeps downloaded media from doing anything on
+// the origin it is served from, which matters most for HTML and SVG
+// attachments. Exported so frontends that don't serve media over HTTP can
+// apply the same policy.
+const MediaContentSecurityPolicy = "sandbox; default-src 'none'; script-src 'none'; media-src 'self';"
 
 var safeMimes = []string{
 	"text/css", "text/plain", "text/csv",
