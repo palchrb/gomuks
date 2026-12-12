@@ -19,10 +19,13 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rs/zerolog"
 )
 
 // A /sync long poll asks the server to wait up to 30 seconds, so a healthy
@@ -48,13 +51,72 @@ func (t *syncRequestTracker) RoundTrip(req *http.Request) (*http.Response, error
 		t.start = time.Now()
 		t.lock.Unlock()
 	}
+	start := time.Now()
 	resp, err := t.next.RoundTrip(req)
 	if isSync {
 		t.lock.Lock()
 		t.start = time.Time{}
 		t.lock.Unlock()
+		if err == nil {
+			resp.Body = &measuredSyncBody{
+				ReadCloser:  resp.Body,
+				start:       start,
+				headersAt:   time.Now(),
+				initial:     !req.URL.Query().Has("since"),
+				longPollFor: req.URL.Query().Get("timeout"),
+			}
+		}
 	}
 	return resp, err
+}
+
+// bigSyncResponse is the size above which a /sync download is logged at
+// info level: catch-ups after an absence, not the long polls in between.
+const bigSyncResponse = 64 << 10
+
+// measuredSyncBody logs how a /sync response arrived once it has been read:
+// the time until the server started answering (which includes computing a
+// catch-up), the time the body took to download, and its size after the
+// browser decompressed it.
+type measuredSyncBody struct {
+	io.ReadCloser
+	start, headersAt time.Time
+	initial          bool
+	longPollFor      string
+	bytes            int
+	logged           bool
+}
+
+func (b *measuredSyncBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.bytes += n
+	if err == io.EOF {
+		b.log()
+	}
+	return n, err
+}
+
+func (b *measuredSyncBody) Close() error {
+	b.log()
+	return b.ReadCloser.Close()
+}
+
+func (b *measuredSyncBody) log() {
+	if b.logged || gmx.Log == nil {
+		return
+	}
+	b.logged = true
+	level := zerolog.DebugLevel
+	if b.bytes >= bigSyncResponse {
+		level = zerolog.InfoLevel
+	}
+	gmx.Log.WithLevel(level).
+		Bool("initial", b.initial).
+		Str("timeout", b.longPollFor).
+		Dur("server_wait", b.headersAt.Sub(b.start)).
+		Dur("download", time.Since(b.headersAt)).
+		Int("bytes", b.bytes).
+		Msg("Sync response received")
 }
 
 func (t *syncRequestTracker) inFlightSince() time.Time {

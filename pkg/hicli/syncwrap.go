@@ -38,6 +38,7 @@ var isDatabaseBusyError = func(error) bool {
 func (h *hiSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, since string) error {
 	c := (*HiClient)(h)
 	c.lastSync = time.Now()
+	defer logSyncSize(ctx, resp, since, c.lastSync)
 	if since != "" {
 		ctx = context.WithValue(ctx, syncContextKey, &syncContext{evt: &jsoncmd.SyncComplete{
 			Since:           &since,
@@ -76,6 +77,39 @@ func (h *hiSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, 
 	c.syncErrors = 0
 	c.markSyncOK()
 	return nil
+}
+
+// Catch-up syncs larger than this, or slower to process, are logged at info
+// level, so the cost of catching up after a long absence can be measured
+// without debug logging. Long polls that return a few events stay at debug.
+const (
+	bigSyncEvents      = 200
+	slowSyncProcessing = time.Second
+)
+
+func logSyncSize(ctx context.Context, resp *mautrix.RespSync, since string, start time.Time) {
+	var timelineEvents, stateEvents, limitedRooms int
+	for _, room := range resp.Rooms.Join {
+		timelineEvents += len(room.Timeline.Events)
+		stateEvents += len(room.State.Events)
+		if room.Timeline.Limited {
+			limitedRooms++
+		}
+	}
+	duration := time.Since(start)
+	level := zerolog.DebugLevel
+	if timelineEvents >= bigSyncEvents || duration >= slowSyncProcessing {
+		level = zerolog.InfoLevel
+	}
+	zerolog.Ctx(ctx).WithLevel(level).
+		Bool("initial", since == "").
+		Int("joined_rooms", len(resp.Rooms.Join)).
+		Int("limited_rooms", limitedRooms).
+		Int("timeline_events", timelineEvents).
+		Int("state_events", stateEvents).
+		Int("to_device_events", len(resp.ToDevice.Events)).
+		Dur("processing_duration", duration).
+		Msg("Processed sync response")
 }
 
 func (h *hiSyncer) OnFailedSync(_ *mautrix.RespSync, err error) (time.Duration, error) {

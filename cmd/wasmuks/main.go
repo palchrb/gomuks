@@ -420,10 +420,10 @@ func main() {
 		Int("memory_limit_mb", memoryLimitMB).
 		Int("gc_ballast_mb", ballastMB).
 		Msg("wasm configuration")
+	// Before StartClient: a verified device starts syncing right away, and
+	// the first sync, the catch-up, is the one worth measuring.
+	trackSyncRequests()
 	gmx.StartClient()
-	if gmx.Client != nil {
-		trackSyncRequests()
-	}
 	if stats := gmx.Client.DB.RawDB.Stats(); stats.InUse > 0 {
 		gmx.Log.Error().Int("in_use", stats.InUse).Msg("Database connections still in use after startup, expect hangs")
 	}

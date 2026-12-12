@@ -289,7 +289,7 @@ history.
 Everything is logged to the browser console. The default level is `debug`,
 which is very chatty (every decrypted event); set `"log_level": "info"` in
 `config.json` to keep only the lines below, or type this in the console's
-filter box: `/Memory stats|wasm compile|wasm configuration|Initial room list|Storage persistence/`.
+filter box: `/Memory stats|wasm compile|wasm configuration|Initial room list|Storage persistence|Sync response|Processed sync/`.
 Open DevTools before loading the page and look for:
 
 | Line | Meaning |
@@ -297,6 +297,8 @@ Open DevTools before loading the page and look for:
 | `wasm compile+instantiate: N ms` | Time V8 spent compiling the 30 MB module. Should be well under a second on a PC. |
 | `wasm configuration` | Effective `config.json` values (memory limit, GC ballast). |
 | `Initial room list sent` | Time from Go start to the room list, number of rooms, and heap size right after the initial sync. |
+| `Sync response received` | A large `/sync` response (64 KB or more, so a catch-up rather than a long poll): `server_wait` is until the server started answering, which includes computing the catch-up, `download` the transfer, `bytes` the size after decompression. |
+| `Processed sync response` | Rooms, timeline and state events in a large or slow sync, how many rooms came back `limited` (more new events than the 100 per room the filter asks for), and how long storing and decrypting it took. |
 | `Memory stats` | Go heap every 30 seconds (`heap_alloc_mb` is live data, `heap_sys_mb` is what wasm memory has grown to and never shrinks). |
 
 For the browser's own view, use Chrome's Task Manager (Shift+Esc): the
