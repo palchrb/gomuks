@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -78,10 +79,25 @@ type Gomuks struct {
 	stopChan chan struct{}
 
 	EventBuffer *EventBuffer
-	execBuffer  *ExecutionBuffer[json.RawMessage, *mautrix.RespError]
+
+	// PickleKeyOverride replaces the default pickle key for the crypto store.
+	// It must be set before the client is initialized and never changed for
+	// an existing database.
+	PickleKeyOverride []byte
+	execBuffer        *ExecutionBuffer[json.RawMessage, *mautrix.RespError]
+
+	// UploadMediaFunc replaces the filesystem-based media upload where the
+	// shared code uploads something itself, which is the image in a URL
+	// preview. Nil means use UploadMedia, which needs a temp file; the wasm
+	// build has no filesystem and keeps the upload in memory instead.
+	UploadMediaFunc func(ctx context.Context, reader io.Reader, params jsoncmd.UploadMediaParams) (*event.MessageEventContent, error)
 
 	// Maps from temporary MXC URIs from by the media repository for URL
-	// previews to permanent MXC URIs suitable for sending in an inline preview
+	// previews to permanent MXC URIs suitable for sending in an inline
+	// preview. Previews for several links in one message are resolved in
+	// parallel, so the lock is not optional: a concurrent map write is a
+	// fatal error that no recover can catch.
+	temporaryMXCLock                sync.Mutex
 	temporaryMXCToPermanent         map[id.ContentURIString]id.ContentURIString
 	temporaryMXCToEncryptedFileInfo map[id.ContentURIString]*event.EncryptedFileInfo
 	temporaryMXCToBlurhash          map[id.ContentURIString]string
@@ -193,6 +209,20 @@ func (gmx *Gomuks) StartClient() {
 	}
 }
 
+// InitClient creates the hicli client instance (opening the database) without
+// loading the account or starting the sync loop.
+func (gmx *Gomuks) InitClient() error {
+	return gmx.initClient()
+}
+
+// PickleKey returns the key used to pickle olm/megolm state in the crypto store.
+func (gmx *Gomuks) PickleKey() []byte {
+	if len(gmx.PickleKeyOverride) > 0 {
+		return gmx.PickleKeyOverride
+	}
+	return []byte("meow")
+}
+
 func (gmx *Gomuks) initClient() error {
 	gmx.initLock.Lock()
 	defer gmx.initLock.Unlock()
@@ -211,7 +241,7 @@ func (gmx *Gomuks) initClient() error {
 		rawDB,
 		nil,
 		gmx.Log.With().Str("component", "hicli").Logger(),
-		[]byte("meow"),
+		gmx.PickleKey(),
 		gmx.HandleEvent,
 	)
 	gmx.Client.Client.SyncPresence = ptr.Val(gmx.Config.Matrix.SetPresence)
