@@ -259,6 +259,8 @@ function captureLogs() {
 	}
 }
 
+let startupStage = "starting"
+
 ;(async () => {
 	captureLogs()
 	const go = new Go()
@@ -266,8 +268,11 @@ function captureLogs() {
 	go.exit = (code: number) => {
 		exitCode = code
 	}
+	startupStage = "opening SQLite"
 	await initSqlite()
+	startupStage = "loading the pickle key"
 	self.wasmuksPickleKey = await loadPickleKey()
+	startupStage = "compiling the wasm backend"
 	const compileStart = performance.now()
 	const instance = await initGomuksWasm(go.importObject)
 	const memory = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
@@ -275,7 +280,9 @@ function captureLogs() {
 		`wasm compile+instantiate: ${(performance.now() - compileStart).toFixed(0)} ms`,
 		memory ? `(worker JS heap ${(memory.usedJSHeapSize / 1048576).toFixed(0)} MB)` : "",
 	)
+	startupStage = "setting up the media channel"
 	await setupMediaChannel()
+	startupStage = "running the Go backend"
 	await go.run(instance)
 	// Panics and fatal logs are the last thing written, so the tail is
 	// what matters. Skip the stack trace lines of a panic.
@@ -292,11 +299,17 @@ function captureLogs() {
 	})
 })().catch(err => {
 	console.error("Fatal error in wasm worker:", err)
-	let error = `${err}`
+	let error = `${err} (while ${startupStage})`
 	if (/GetDirectory|SecurityError|OPFS|SAH pool/i.test(error)) {
 		error = "The browser refused access to its origin private file system, which gomuks needs for its"
 			+ " database. This happens in private windows and when another tab already holds the database."
 			+ ` (${error})`
+	} else {
+		// Shown on screen, so a phone without developer tools still tells
+		// where it broke.
+		const stack = (err as Error)?.stack?.split("\n").slice(0, 12).join("\n")
+		const tail = recentLogs.slice(-6)
+		error += `${stack ? `\n\nStack:\n${stack}` : ""}${tail.length ? `\n\nLast log lines:\n${tail.join("\n")}` : ""}`
 	}
 	self.postMessage({
 		command: "wasm-connection",
