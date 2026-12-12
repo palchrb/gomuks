@@ -1,0 +1,6 @@
+web/node_modules
+web/dist
+web/src/api/wasm/_gomuks.wasm
+web/wasmtest/node_modules
+desktop/node_modules
+config.json
