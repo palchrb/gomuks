@@ -25,6 +25,33 @@ node smoke.mjs
 SMOKE_NO_CONFIG=1 node smoke.mjs   # without a config.json
 ```
 
+## Logged-in test
+
+`synapse.mjs` runs the app against a real homeserver. It registers two fresh
+users, sets up encryption through the UI, and checks:
+
+- live sync
+- sending a message
+- unread counts
+- catch-up after a restart, with one room that got more new messages than the
+  sync timeline limit
+- logging out and logging in again with the recovery key
+
+It needs a Synapse with `registration_shared_secret` set. A throwaway one is
+enough:
+
+```sh
+python3 -m venv synvenv && synvenv/bin/pip install matrix-synapse
+synvenv/bin/python -m synapse.app.homeserver --server-name localhost \
+	--config-path homeserver.yaml --generate-config --report-stats=no
+# set bind_addresses to ['127.0.0.1'] if the machine has no IPv6
+synvenv/bin/python -m synapse.app.homeserver --config-path homeserver.yaml &
+REG_SECRET="$(grep -m1 "^registration_shared_secret" homeserver.yaml | cut -d'"' -f2)" node synapse.mjs
+```
+
+`HS_URL` sets the homeserver, `http://127.0.0.1:8008` by default, and
+`BIG_BACKLOG` sets how many messages the busy room gets, 150 by default.
+
 ## Crash test
 
 `crash/run.mjs` kills a worker in the middle of SQLite write transactions on

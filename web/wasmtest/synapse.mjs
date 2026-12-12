@@ -1,0 +1,238 @@
+// Logged-in test of the wasm build against a real homeserver: login, live
+// sync, sending, catch-up after a restart (including a room with more new
+// messages than the sync timeline limit), and logout.
+//
+// Needs a Synapse with registration_shared_secret set; fresh users are
+// registered for every run:
+//   HS_URL=http://127.0.0.1:8008 REG_SECRET=... node synapse.mjs [path/to/web/dist]
+import crypto from "node:crypto"
+import http from "node:http"
+import fs from "node:fs"
+import path from "node:path"
+import { launchChromium } from "./browser.js"
+
+const HS = process.env.HS_URL ?? "http://127.0.0.1:8008"
+const REG_SECRET = process.env.REG_SECRET
+if (!REG_SECRET) {
+	console.error("REG_SECRET (the homeserver's registration_shared_secret) is required")
+	process.exit(2)
+}
+const BIG = Number(process.env.BIG_BACKLOG ?? 150)
+const root = path.resolve(process.argv[2] ?? "../dist")
+
+const types = {
+	".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json",
+	".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml",
+}
+const server = http.createServer((req, res) => {
+	const url = new URL(req.url, "http://x")
+	const file = path.join(root, url.pathname === "/" ? "index.html" : url.pathname)
+	if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+		res.writeHead(404)
+		res.end("not found")
+		return
+	}
+	res.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream" })
+	fs.createReadStream(file).pipe(res)
+})
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+const baseURL = `http://127.0.0.1:${server.address().port}`
+
+const failures = []
+const check = (cond, msg) => {
+	console.log(`${cond ? "ok  " : "FAIL"} ${msg}`)
+	if (!cond) {
+		failures.push(msg)
+	}
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+// --- Plain client-server API helpers for the second user ---
+async function api(token, method, endpoint, body) {
+	const resp = await fetch(`${HS}/_matrix/client/v3${endpoint}`, {
+		method,
+		headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+		body: body ? JSON.stringify(body) : undefined,
+	})
+	const data = await resp.json()
+	if (!resp.ok) {
+		throw new Error(`${method} ${endpoint}: ${resp.status} ${JSON.stringify(data)}`)
+	}
+	return data
+}
+const login = (user, password) => api(null, "POST", "/login", {
+	type: "m.login.password", identifier: { type: "m.id.user", user }, password,
+}).then(r => r.access_token)
+let txn = 0
+const send = (token, room, body) =>
+	api(token, "PUT", `/rooms/${encodeURIComponent(room)}/send/m.room.message/t${Date.now()}-${txn++}`, {
+		msgtype: "m.text", body,
+	})
+
+const runID = Date.now().toString(36)
+async function register(localpart, password) {
+	const { nonce } = await fetch(`${HS}/_synapse/admin/v1/register`).then(r => r.json())
+	const mac = crypto.createHmac("sha1", REG_SECRET)
+		.update(`${nonce}\0${localpart}\0${password}\0notadmin`).digest("hex")
+	const resp = await fetch(`${HS}/_synapse/admin/v1/register`, {
+		method: "POST", headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ nonce, username: localpart, password, admin: false, mac }),
+	})
+	const data = await resp.json()
+	if (!resp.ok) {
+		throw new Error(`register ${localpart}: ${JSON.stringify(data)}`)
+	}
+	return data.user_id
+}
+const PASS1 = "pw-1", PASS2 = "pw-2"
+const USER1 = await register(`alice-${runID}`, PASS1)
+const USER2 = await register(`bob-${runID}`, PASS2)
+const bob = await login(USER2, PASS2)
+const mkRoom = name => api(bob, "POST", "/createRoom", { name: `${name} ${runID}`, invite: [USER1], preset: "private_chat" })
+	.then(r => r.room_id)
+const small = await mkRoom("Small")
+const big = await mkRoom("Big")
+for (let i = 1; i <= 3; i++) {
+	await send(bob, small, `before login ${i}`)
+}
+
+// --- Browser ---
+const browser = await launchChromium()
+const context = await browser.newContext()
+const logs = []
+const attach = page => {
+	page.on("console", msg => {
+		const text = msg.text()
+		if (!/Sync response received|Processed sync response/.test(text)) {
+			logs.push(`[${msg.type()}] ${text}`)
+			return
+		}
+		// The text preview stops after five fields; get the whole object.
+		const idx = logs.push(`[${msg.type()}] ${text}`) - 1
+		Promise.all(msg.args().map(arg => arg.jsonValue().catch(() => null))).then(vals => {
+			logs[idx] = `[${msg.type()}] ${vals.map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" ")}`
+		})
+	})
+	page.on("pageerror", err => logs.push(`[pageerror] ${err}`))
+}
+const roomState = (page, roomID) => page.evaluate(id => {
+	const entry = window.client?.store.roomListEntries.get(id)
+	return entry ? {
+		unread: entry.unread_messages, notif: entry.unread_notifications, preview: entry.preview_event?.content?.body,
+	} : null
+}, roomID)
+const waitFor = async (fn, timeout, what) => {
+	const start = Date.now()
+	while (Date.now() - start < timeout) {
+		const val = await fn().catch(() => null)
+		if (val) {
+			return Date.now() - start
+		}
+		await sleep(100)
+	}
+	console.log(logs.slice(-40).join("\n"))
+	await page.screenshot({ path: process.env.SHOT ?? "/tmp/synapse-fail.png" }).catch(() => {})
+	throw new Error(`timed out waiting for ${what}`)
+}
+
+let page = await context.newPage()
+attach(page)
+let recoveryKey = null
+async function loginAndVerify() {
+	await page.waitForSelector("#mxlogin-username", { timeout: 60000 })
+	await page.fill("#mxlogin-username", USER1)
+	await page.fill("#mxlogin-homeserver-url", HS)
+	await page.fill("#mxlogin-password", PASS1)
+	await page.click("button[type=submit]")
+	if (!recoveryKey) {
+		await page.getByRole("button", { name: "Set up encryption" }).click({ timeout: 60000 })
+		await page.waitForSelector("#mxlogin-recoverykey")
+		recoveryKey = await page.inputValue("#mxlogin-recoverykey")
+		await page.getByRole("button", { name: "Confirm setup" }).click({ timeout: 15000 })
+	} else {
+		await page.fill("input[placeholder='Recovery key or passphrase']", recoveryKey, { timeout: 60000 })
+		await page.getByRole("button", { name: "Verify" }).click()
+	}
+}
+await page.goto(baseURL)
+await loginAndVerify()
+// Invites show up first; accept them through the RPC like the UI does.
+await waitFor(() => page.evaluate(ids => ids.every(id => window.client?.store.inviteRooms.has(id)), [small, big]),
+	60000, "invites")
+await page.evaluate(ids => Promise.all(ids.map(id => window.client.rpc.joinRoom(id))), [small, big])
+await waitFor(() => page.evaluate(ids => ids.every(id => window.client.store.rooms.has(id) &&
+	!window.client.store.inviteRooms.has(id)), [small, big]), 30000, "joined rooms")
+check(true, "logged in and joined both rooms")
+
+// Live sync.
+await send(bob, small, "live message")
+const liveMS = await waitFor(async () => (await roomState(page, small))?.preview === "live message", 30000, "live message")
+check(true, `live message arrived in ${liveMS} ms`)
+const s1 = await roomState(page, small)
+check(s1.unread === 1, `unread after join + 1 live message is 1 (got ${s1.unread})`)
+
+// Send from the browser and see it on the server.
+await page.evaluate(id => window.client.sendMessage({ room_id: id, text: "hello from wasmuks", mentions: { user_ids: [], room: false } }), small)
+await waitFor(async () => {
+	const msgs = await api(bob, "GET", `/rooms/${encodeURIComponent(small)}/messages?dir=b&limit=5`)
+	return msgs.chunk.some(evt => evt.content?.body === "hello from wasmuks")
+}, 30000, "own message on server")
+check(true, "message sent from wasmuks reached the server")
+await sleep(1000)
+const s2 = await roomState(page, small)
+check(s2.unread === 0, `own message clears unread (got ${s2.unread})`)
+
+// Restart with a backlog: more messages than the sync timeline limit in Big.
+await page.close()
+await sleep(2000)
+const backlogStart = Date.now()
+for (let i = 1; i <= BIG; i++) {
+	await send(bob, big, `backlog ${i}`)
+}
+for (let i = 1; i <= 5; i++) {
+	await send(bob, small, `while away ${i}`)
+}
+console.log(`     sent ${BIG + 5} messages while closed in ${Date.now() - backlogStart} ms`)
+
+const logStart = logs.length
+page = await context.newPage()
+attach(page)
+const openStart = Date.now()
+await page.goto(baseURL)
+await waitFor(() => roomState(page, big), 60000, "room list after restart")
+const listMS = Date.now() - openStart
+await waitFor(async () => (await roomState(page, big))?.preview === `backlog ${BIG}`, 60000, "catch-up")
+const catchupMS = Date.now() - openStart
+check(true, `after restart: room list in ${listMS} ms, caught up in ${catchupMS} ms`)
+const bigState = await roomState(page, big)
+const smallState = await roomState(page, small)
+console.log(`     Big: ${BIG} new, unread shown ${bigState.unread}; Small: 5 new, unread shown ${smallState.unread}`)
+check(smallState.unread === 5, `Small unread after restart is 5 (got ${smallState.unread})`)
+// With more new messages than the sync timeline limit (100), the server
+// sends a limited timeline and hicli only counts what it received; the gap
+// isn't counted. This checks it is at least that, not zero.
+check(bigState.unread >= Math.min(BIG, 100),
+	`Big unread after restart counts at least the received events (${BIG} new, shows ${bigState.unread})`)
+for (const line of logs.slice(logStart)) {
+	if (/Sync response received|Processed sync response/.test(line)) {
+		console.log(`     log: ${line.slice(0, 400)}`)
+	}
+}
+
+// Logout: page reloads to the login screen, and logging in again works.
+await page.evaluate(() => window.client.logout()).catch(() => {})
+await page.waitForSelector("#mxlogin-username", { timeout: 60000 })
+check(true, "logout returned to the login screen")
+await loginAndVerify()
+await waitFor(() => roomState(page, big), 60000, "room list after logging in again")
+check(true, "logging in again after logout works (needed the recovery key again, so local state was wiped)")
+
+await browser.close()
+server.close()
+if (failures.length) {
+	console.log("\nBrowser log (last 60 lines):")
+	console.log(logs.slice(-60).join("\n"))
+	console.log(`\n${failures.length} check(s) failed`)
+	process.exit(1)
+}
+console.log("\nSYNAPSE TEST OK")
