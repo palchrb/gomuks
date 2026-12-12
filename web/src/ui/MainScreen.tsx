@@ -19,12 +19,14 @@ import { SyncLoader } from "react-spinners"
 import Client from "@/api/client.ts"
 import { RoomListFilter, RoomStateStore } from "@/api/statestore"
 import type { EventID, RoomID } from "@/api/types"
+import WasmClient from "@/api/wasmclient.ts"
 import { useEventAsState } from "@/util/eventdispatcher.ts"
 import { hackyIsSafari } from "@/util/ismobile.ts"
 import { ensureString, ensureStringArray, parseMatrixURI } from "@/util/validation.ts"
 import ClientContext from "./ClientContext.ts"
-import MainScreenContext, { MainScreenContextFields, SetActiveRoomExtra } from "./MainScreenContext.ts"
+import MainScreenContext, { MainScreenContextFields, PendingShare, SetActiveRoomExtra } from "./MainScreenContext.ts"
 import StylePreferences from "./StylePreferences.tsx"
+import WasmSyncBar from "./WasmSyncBar.tsx"
 import Keybindings from "./keybindings.ts"
 import { ModalContext, ModalWrapper, NestableModalContext } from "./modal"
 import RightPanel, { RightPanelProps } from "./rightpanel/RightPanel.tsx"
@@ -36,6 +38,7 @@ import { useResizeHandle } from "./util/useResizeHandle.tsx"
 import "./MainScreen.css"
 
 class ContextFields implements MainScreenContextFields {
+	public isReal = true
 	public keybindings: Keybindings
 	private rightPanelStack: RightPanelProps[] = []
 
@@ -43,11 +46,12 @@ class ContextFields implements MainScreenContextFields {
 		private directSetRightPanel: (props: RightPanelProps | null) => void,
 		private directSetActiveRoom: (room: RoomStateStore | RoomPreviewProps | null) => void,
 		private directSetSpace: (space: RoomListFilter | null) => void,
-		private pendingShareRef: RefObject<File | null>,
+		private pendingShareRef: RefObject<PendingShare | null>,
 		private markPendingShareChanged: () => void,
 		private client: Client,
 	) {
 		this.keybindings = new Keybindings(client.store, this)
+		client.passwordCache = undefined
 		client.store.switchRoom = this.setActiveRoom
 	}
 
@@ -74,9 +78,10 @@ class ContextFields implements MainScreenContextFields {
 			this.directSetRightPanel(props)
 			for (let i = this.rightPanelStack.length - 1; i >= 0; i--) {
 				if (equal(this.rightPanelStack[i], props)) {
+					const length = this.rightPanelStack.length
 					this.rightPanelStack = this.rightPanelStack.slice(0, i + 1)
 					if (pushState) {
-						history.go(i - this.rightPanelStack.length)
+						history.go(i + 1 - length)
 					}
 					return
 				}
@@ -88,15 +93,22 @@ class ContextFields implements MainScreenContextFields {
 		}
 	}
 
-	setPendingShare = (share: File | null) => {
+	setPendingShare = (share: PendingShare | null, room_id?: RoomID | null) => {
 		if (share !== null) {
-			this.setActiveRoom(null)
+			if (!room_id) {
+				this.setActiveRoom(null)
+			}
+			window.closeModal()
+			window.closeNestableModal()
 		}
 		this.pendingShareRef.current = share
+		if (room_id) {
+			this.setActiveRoom(room_id)
+		}
 		this.markPendingShareChanged()
 	}
 
-	get pendingShare(): File | null {
+	get pendingShare(): PendingShare | null {
 		return this.pendingShareRef.current
 	}
 
@@ -119,7 +131,7 @@ class ContextFields implements MainScreenContextFields {
 
 	setSpace = (space: RoomListFilter | null, pushState = true) => {
 		if (space === this.client.store.currentRoomListFilter) {
-			if (space && pushState && !this.client.store.activeRoomID) {
+			if (space && space.id.startsWith("!") && pushState && !this.client.store.activeRoomID) {
 				this.setActiveRoom(space.id)
 			}
 			return
@@ -232,6 +244,7 @@ class ContextFields implements MainScreenContextFields {
 
 	clickRightPanelOpener = (evt: React.MouseEvent) => {
 		evt.preventDefault()
+		evt.stopPropagation()
 		const type = evt.currentTarget.getAttribute("data-target-panel")
 		const targetUser = evt.currentTarget.getAttribute("data-target-user")
 		const closeModal = evt.currentTarget.getAttribute("data-close-nestable-modal") === "true"
@@ -244,7 +257,13 @@ class ContextFields implements MainScreenContextFields {
 				}
 			}
 		}
-		if (type === "pinned-messages" || type === "members" || type === "notifications" || type === "widgets") {
+		if (
+			type === "pinned-messages"
+			|| type === "members"
+			|| type === "notifications"
+			|| type === "search"
+			|| type === "widgets"
+		) {
 			doSetRightPanel({ type })
 		} else if (type === "user") {
 			doSetRightPanel({ type, userID: targetUser! })
@@ -359,7 +378,7 @@ const MainScreen = () => {
 	const [space, directSetSpace] = useState<RoomListFilter | null>(null)
 	const skipNextTransitionRef = useRef(false)
 	const [rightPanel, directSetRightPanel] = useState<RightPanelProps | null>(null)
-	const pendingShareRef = useRef<File | null>(null)
+	const pendingShareRef = useRef<PendingShare | null>(null)
 	const [, markPendingShareChanged] = useReducer(incrementReducer, 0)
 	const client = use(ClientContext)!
 	const syncStatus = useEventAsState(client.syncStatus)
@@ -368,6 +387,7 @@ const MainScreen = () => {
 	), [client])
 	useEffect(() => {
 		window.mainScreenContext = context
+		window.mainScreenContextResolve()
 		const listener = (evt: Pick<PopStateEvent, "state" | "hasUAVisualTransition">) => {
 			skipNextTransitionRef.current = evt.hasUAVisualTransition
 			const roomID = evt.state?.room_id ?? null
@@ -421,11 +441,11 @@ const MainScreen = () => {
 	}, [context, client])
 	useEffect(() => context.keybindings.listen(), [context])
 	const [roomListWidth, resizeHandle1] = useResizeHandle(
-		350, 96, Math.min(900, window.innerWidth * 0.4),
+		350, 96, Math.min(900, Math.max(window.innerWidth * 0.4, 350)),
 		"roomListWidth", { className: "room-list-resizer" },
 	)
 	const [rightPanelWidth, resizeHandle2] = useResizeHandle(
-		300, 100, Math.min(900, window.innerWidth * 0.4),
+		300, 100, Math.min(900, Math.max(window.innerWidth * 0.4, 300)),
 		"rightPanelWidth", { className: "right-panel-resizer", inverted: true },
 	)
 	const extraStyle = {
@@ -444,7 +464,10 @@ const MainScreen = () => {
 		classNames.push("right-panel-open")
 	}
 	let syncLoader: JSX.Element | null = null
-	if (syncStatus.type === "waiting") {
+	if (client.rpc instanceof WasmClient) {
+		// The data is already local, so never cover it: a thin line at the bottom instead.
+		syncLoader = <WasmSyncBar rpc={client.rpc} syncStatus={syncStatus}/>
+	} else if (syncStatus.type === "waiting") {
 		syncLoader = <div className="sync-status waiting">
 			<SyncLoader color="var(--primary-color)"/>
 			Waiting for first sync...
@@ -482,7 +505,7 @@ const MainScreen = () => {
 					rightPanel={rightPanel}
 					rightPanelResizeHandle={resizeHandle2}
 				/>
-				: <RoomPreview {...renderedRoom} />
+				: <RoomPreview key={renderedRoom.roomID} {...renderedRoom} />
 			: rightPanel && <>
 				<div className="room-view placeholder"/>
 				{resizeHandle2}
@@ -491,7 +514,7 @@ const MainScreen = () => {
 		{context.pendingShare ? <div className="choose-share-target">
 			Select room to share:
 			<br/>
-			<code>{context.pendingShare.name}</code>
+			<code>{context.pendingShare.files?.[0]?.name ?? "Text message"}</code>
 		</div> : null}
 	</main>
 	return <MainScreenContext value={context}>

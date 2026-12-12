@@ -21,10 +21,12 @@ import {
 	DBRoomAccountData,
 	DBSpaceEdge,
 	EventRowID,
+	KeyRestoreProgress,
 	RawDBEvent,
 	TimelineRowTuple,
 } from "./hitypes.ts"
 import {
+	ContentURI,
 	DeviceID,
 	EventID,
 	EventType,
@@ -59,6 +61,7 @@ export interface SendCompleteEvent extends BaseRPCCommand<SendCompleteData> {
 export interface EventsDecryptedData {
 	room_id: RoomID
 	preview_event_rowid?: EventRowID
+	sorting_timestamp?: number
 	events: RawDBEvent[]
 }
 
@@ -71,14 +74,14 @@ export interface ImageAuthTokenEvent extends BaseRPCCommand<string> {
 }
 
 export interface SyncRoom {
-	meta: DBRoom
-	timeline: TimelineRowTuple[] | null
-	events: RawDBEvent[] | null
-	state: Record<EventType, Record<string, EventRowID>> | null
-	reset: boolean
-	notifications: SyncNotification[] | null
-	account_data: Record<EventType, DBRoomAccountData> | null
-	receipts: Record<EventID, DBReceipt[]> | null
+	meta?: DBRoom
+	timeline?: TimelineRowTuple[] | null
+	events?: RawDBEvent[] | null
+	state?: Record<EventType, Record<string, EventRowID>> | null
+	reset?: boolean
+	notifications?: SyncNotification[] | null
+	account_data?: Record<EventType, DBRoomAccountData> | null
+	receipts?: Record<EventID, DBReceipt[]> | null
 	sticky?: EventRowID[] | null
 }
 
@@ -95,21 +98,29 @@ export interface SyncToDevice {
 }
 
 export interface SyncCompleteData {
-	rooms: Record<RoomID, SyncRoom> | null
-	invited_rooms: DBInvitedRoom[] | null
-	left_rooms: RoomID[] | null
-	account_data: Record<EventType, DBAccountData> | null
-	space_edges: Record<RoomID, DBSpaceEdge[]> | null
-	top_level_spaces: RoomID[] | null
+	rooms?: Record<RoomID, SyncRoom> | null
+	invited_rooms?: DBInvitedRoom[] | null
+	left_rooms?: RoomID[] | null
+	account_data?: Record<EventType, DBAccountData> | null
+	space_edges?: Record<RoomID, DBSpaceEdge[]> | null
+	top_level_spaces?: RoomID[] | null
 	since?: string
 	clear_state?: boolean
+	catchup?: boolean
 	to_device?: SyncToDevice[] | null
+	server_timestamp?: number
 }
 
 export interface SyncCompleteEvent extends BaseRPCCommand<SyncCompleteData> {
 	command: "sync_complete"
 }
 
+export interface VerificationState {
+	is_verified: boolean
+	state_checked: boolean
+	has_cross_signing: boolean
+	has_ssss: boolean
+}
 
 export type ClientState = {
 	is_initialized: boolean
@@ -119,9 +130,12 @@ export type ClientState = {
 	is_initialized: boolean
 	is_logged_in: true
 	is_verified: boolean
+	verification_state: VerificationState
 	user_id: UserID
 	device_id: DeviceID
 	homeserver_url: string
+	displayname?: string
+	avatar_url?: ContentURI
 }
 
 export interface ClientStateEvent extends BaseRPCCommand<ClientState> {
@@ -147,10 +161,15 @@ export interface RunData {
 	run_id: string
 	etag: string
 	vapid_key: string
+	listener_id: number
 }
 
 export interface RunIDEvent extends BaseRPCCommand<RunData> {
 	command: "run_id"
+}
+
+export interface KeyBackupRestoreProgressEvent extends BaseRPCCommand<KeyRestoreProgress> {
+	command: "key_backup_restore_progress"
 }
 
 export interface ResponseCommand extends BaseRPCCommand<unknown> {
@@ -174,6 +193,7 @@ export type RPCEvent =
 	SyncCompleteEvent |
 	ImageAuthTokenEvent |
 	InitCompleteEvent |
-	RunIDEvent
+	RunIDEvent |
+	KeyBackupRestoreProgressEvent
 
 export type RPCCommand = RPCEvent | ResponseCommand | ErrorCommand | PingCommand

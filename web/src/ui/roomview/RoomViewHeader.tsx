@@ -16,7 +16,7 @@
 import React, { use } from "react"
 import { getRoomAvatarThumbnailURL, getRoomAvatarURL } from "@/api/media.ts"
 import { RoomStateStore } from "@/api/statestore"
-import { getModalStyleFromButton } from "@/ui/menu/util.ts"
+import { getModalStyleFromButton } from "@/ui/menu"
 import { useEventAsState } from "@/util/eventdispatcher.ts"
 import MainScreenContext from "../MainScreenContext.ts"
 import { LightboxContext, NestableModalContext, modals } from "../modal"
@@ -26,6 +26,7 @@ import PeopleIcon from "@/icons/group.svg?react"
 import MoreIcon from "@/icons/more.svg?react"
 import NotificationsIcon from "@/icons/notifications.svg?react"
 import PinIcon from "@/icons/pin.svg?react"
+import SearchIcon from "@/icons/search.svg?react"
 import SettingsIcon from "@/icons/settings.svg?react"
 import WidgetIcon from "@/icons/widgets.svg?react"
 import "./RoomViewHeader.css"
@@ -71,8 +72,14 @@ const RoomViewHeader = ({ room }: RoomViewHeaderProps) => {
 				onClick={mainScreen.clickRightPanelOpener}
 				title="Notification Center"
 			><NotificationsIcon />{titles && "Notification Center"}</button>
-			<button title="Explore room state" onClick={openRoomStateExplorer}>
-				<CodeIcon/>{titles && "Explore room state"}
+			<button
+				data-target-panel="search"
+				data-close-nestable-modal={titles}
+				onClick={mainScreen.clickRightPanelOpener}
+				title="Search"
+			><SearchIcon />{titles && "Search"}</button>
+			<button title="Open devtools" onClick={openRoomStateExplorer}>
+				<CodeIcon/>{titles && "Open devtools"}
 			</button>
 			<button title="Room Settings" onClick={openSettings}>
 				<SettingsIcon/>{titles && "Room Settings"}

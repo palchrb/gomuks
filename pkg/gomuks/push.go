@@ -26,9 +26,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,6 +81,9 @@ func (gmx *Gomuks) SendPushNotifications(sync *jsoncmd.SyncComplete) {
 		if room.DismissNotifications && len(push.Dismiss) < 10 {
 			push.Dismiss = append(push.Dismiss, PushDismiss{RoomID: room.Meta.ID})
 		}
+		if room.DismissNotifications && gmx.DesktopKey != "" {
+			emitDesktopDismiss(room.Meta.ID)
+		}
 		for _, notif := range room.Notifications {
 			if ctx == nil {
 				ctx = gmx.Log.With().
@@ -88,6 +93,9 @@ func (gmx *Gomuks) SendPushNotifications(sync *jsoncmd.SyncComplete) {
 			msg := gmx.formatPushNotificationMessage(ctx, notif)
 			if msg == nil {
 				continue
+			}
+			if gmx.DesktopKey != "" {
+				emitDesktopPush(gmx.toDesktopNotification(ctx, *msg))
 			}
 			msgJSON, err := json.Marshal(msg)
 			if err != nil {
@@ -131,6 +139,16 @@ func (gmx *Gomuks) SendPushNotifications(sync *jsoncmd.SyncComplete) {
 	}
 }
 
+func emitDesktopPush(notif PushNewMessage) {
+	data, _ := json.Marshal(map[string]any{"desktop_notification": &notif})
+	fmt.Printf("%s\n", data)
+}
+
+func emitDesktopDismiss(roomID id.RoomID) {
+	data, _ := json.Marshal(map[string]any{"dismiss_notification": roomID})
+	fmt.Printf("%s\n", data)
+}
+
 func (pn *PushNotification) Split(yield func(*PushNotification) bool) {
 	const maxSize = 2000
 	currentSize := 0
@@ -145,7 +163,6 @@ func (pn *PushNotification) Split(yield func(*PushNotification) bool) {
 			yield(&PushNotification{
 				Dismiss:      pn.Dismiss,
 				RawMessages:  pn.RawMessages[offset:i],
-				OrigMessages: pn.OrigMessages[offset:i],
 				ImageAuth:    pn.ImageAuth,
 				HasImportant: hasSound,
 			})
@@ -159,7 +176,6 @@ func (pn *PushNotification) Split(yield func(*PushNotification) bool) {
 	yield(&PushNotification{
 		Dismiss:      pn.Dismiss,
 		RawMessages:  pn.RawMessages[offset:],
-		OrigMessages: pn.OrigMessages[offset:],
 		ImageAuth:    pn.ImageAuth,
 		HasImportant: hasSound,
 	})
@@ -181,37 +197,39 @@ func (gmx *Gomuks) SendPushNotification(ctx context.Context, pushRegs []*databas
 		return
 	}
 	for _, reg := range pushRegs {
+		devicePayload := rawPayload
+		encrypted := false
+		if reg.Encryption.Key != nil {
+			var err error
+			devicePayload, err = encryptPush(rawPayload, reg.Encryption.Key)
+			if err != nil {
+				log.Err(err).Str("device_id", reg.DeviceID).Msg("Failed to encrypt push payload")
+				continue
+			}
+			encrypted = true
+		}
 		var shouldDelete bool
 		switch reg.Type {
 		case database.PushTypeFCM:
-			if reg.Encryption.Key == nil {
+			if !encrypted {
 				log.Warn().
 					Str("device_id", reg.DeviceID).
 					Msg("FCM push registration doesn't have encryption key")
 				continue
 			}
-			devicePayload, err := encryptPush(rawPayload, reg.Encryption.Key)
-			if err != nil {
-				log.Err(err).Str("device_id", reg.DeviceID).Msg("Failed to encrypt push payload")
-				continue
+			var token WrappedFCMToken
+			if len(reg.Data) > 0 && reg.Data[0] == '"' {
+				token.Gateway = strings.TrimPrefix(gmx.Config.Push.FCMGateway, "https://")
+				err = json.Unmarshal(reg.Data, &token.Token)
+			} else {
+				err = json.Unmarshal(reg.Data, &token)
 			}
-			var token string
-			err = json.Unmarshal(reg.Data, &token)
 			if err != nil {
 				log.Err(err).Str("device_id", reg.DeviceID).Msg("Failed to unmarshal FCM token")
 				continue
 			}
 			shouldDelete = gmx.SendFCMPush(ctx, token, devicePayload, notif.HasImportant)
 		case database.PushTypeWeb:
-			devicePayload := rawPayload
-			if reg.Encryption.Key != nil {
-				var err error
-				devicePayload, err = encryptPush(rawPayload, reg.Encryption.Key)
-				if err != nil {
-					log.Err(err).Str("device_id", reg.DeviceID).Msg("Failed to encrypt push payload")
-					continue
-				}
-			}
 			var sub webpush.Subscription
 			err = json.Unmarshal(reg.Data, &sub)
 			if err != nil {
@@ -219,18 +237,6 @@ func (gmx *Gomuks) SendPushNotification(ctx context.Context, pushRegs []*databas
 				continue
 			}
 			shouldDelete = gmx.SendWebPush(ctx, &sub, devicePayload, notif.HasImportant)
-		case database.PushTypeNtfy:
-			var target ntfyTarget
-			err = json.Unmarshal(reg.Data, &target)
-			if err != nil {
-				log.Err(err).Str("device_id", reg.DeviceID).Msg("Failed to unmarshal ntfy target")
-				continue
-			}
-			if target.URL == "" {
-				log.Warn().Str("device_id", reg.DeviceID).Msg("ntfy registration has empty URL")
-				continue
-			}
-			shouldDelete = gmx.SendNtfyPush(ctx, &target, notif)
 		}
 		if shouldDelete {
 			log.Debug().Str("device_id", reg.DeviceID).Msg("Expiring push registration as gateway returned 404")
@@ -266,41 +272,62 @@ type PushRequest struct {
 	Owner        string `json:"owner"`
 	Payload      []byte `json:"payload"`
 	HighPriority bool   `json:"high_priority"`
+	AppID        string `json:"app_id,omitempty"`
 }
 
-func (gmx *Gomuks) SendFCMPush(ctx context.Context, token string, payload []byte, highPriority bool) (shouldDelete bool) {
+func (gmx *Gomuks) SendFCMPush(ctx context.Context, token WrappedFCMToken, payload []byte, highPriority bool) (shouldDelete bool) {
 	wrappedPayload, _ := json.Marshal(&PushRequest{
-		Token:        token,
+		Token:        token.Token,
 		Payload:      payload,
 		HighPriority: highPriority,
+		AppID:        token.AppID,
 		// User ID is sent for debugging purposes and logged in the push gateway, but not sent to Google
 		Owner: gmx.Client.Account.UserID.String(),
 	})
-	url := fmt.Sprintf("%s/_gomuks/push/fcm", gmx.Config.Push.FCMGateway)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(wrappedPayload))
+	if token.Gateway != strings.TrimPrefix(gmx.Config.Push.FCMGateway, "https://") &&
+		!slices.Contains(gmx.Config.Push.FCMGatewayWhitelist, token.Gateway) {
+		zerolog.Ctx(ctx).Warn().
+			Str("gateway", token.Gateway).
+			Msg("Push gateway is not whitelisted")
+		return
+	}
+	u := &url.URL{
+		Scheme: "https",
+		Host:   token.Gateway,
+		Path:   "/_gomuks/push/fcm",
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(wrappedPayload))
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to create push request")
 		return
 	}
 	resp, err := pushClient.Do(req)
 	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Str("push_token", token).Msg("Failed to send push request")
+		zerolog.Ctx(ctx).Err(err).Str("push_token", token.Token).Msg("Failed to send push request")
 	} else if resp.StatusCode != http.StatusOK {
 		zerolog.Ctx(ctx).Error().
 			Int("status", resp.StatusCode).
-			Str("push_token", token).
+			Str("push_token", token.Token).
 			Msg("Non-200 status while sending push request")
 		shouldDelete = resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone
 	} else {
-		zerolog.Ctx(ctx).Trace().
+		pushID, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		zerolog.Ctx(ctx).Debug().
 			Int("status", resp.StatusCode).
-			Str("push_token", token).
+			Str("push_token", token.Token).
+			Bytes("push_id", pushID).
 			Msg("Sent push request")
 	}
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
 	return
+}
+
+type WrappedFCMToken struct {
+	Token   string `json:"token"`
+	Gateway string `json:"gateway,omitempty"`
+	AppID   string `json:"app_id,omitempty"`
 }
 
 func (gmx *Gomuks) SendWebPush(ctx context.Context, sub *webpush.Subscription, payload []byte, important bool) (shouldDelete bool) {
@@ -330,100 +357,6 @@ func (gmx *Gomuks) SendWebPush(ctx context.Context, sub *webpush.Subscription, p
 			Msg("Sent push request")
 	}
 	if resp != nil {
-		_ = resp.Body.Close()
-	}
-	return
-}
-
-type ntfyTarget struct {
-	URL     string `json:"url"`
-	Token   string `json:"token,omitempty"`
-	BaseURL string `json:"base_url,omitempty"`
-}
-
-type ntfyMessage struct {
-	Title    string   `json:"title,omitempty"`
-	Message  string   `json:"message"`
-	Tags     []string `json:"tags,omitempty"`
-	Priority int      `json:"priority,omitempty"`
-	Click    string   `json:"click,omitempty"`
-	Markdown bool     `json:"markdown,omitempty"`
-}
-
-// SendNtfyPush publishes each message in notif.OrigMessages as a separate
-// structured ntfy notification. ntfy clients display the title/body natively,
-// so unlike FCM/Web push we do not send the encrypted payload — we build a
-// human-readable message per event instead.
-func (gmx *Gomuks) SendNtfyPush(ctx context.Context, target *ntfyTarget, notif *PushNotification) (shouldDelete bool) {
-	log := zerolog.Ctx(ctx)
-	for _, msg := range notif.OrigMessages {
-		title := msg.Sender.Name
-		if msg.RoomName != "" && msg.RoomName != msg.Sender.Name {
-			title = fmt.Sprintf("%s (%s)", msg.Sender.Name, msg.RoomName)
-		}
-		priority := 3
-		if msg.Mention || msg.Sound {
-			priority = 4
-		}
-		var tags []string
-		if msg.Mention {
-			tags = append(tags, "loudspeaker")
-		} else if msg.Reply {
-			tags = append(tags, "speech_balloon")
-		}
-		var click string
-		if target.BaseURL != "" {
-			// Same URI format as pushmuks-sw.js: matrix:roomid/<room_id without !>/e/<event_id without $>
-			matrixURI := fmt.Sprintf("matrix:roomid/%s/e/%s",
-				strings.TrimPrefix(string(msg.RoomID), "!"),
-				strings.TrimPrefix(string(msg.EventID), "$"))
-			click = fmt.Sprintf("%s/#/uri/%s",
-				strings.TrimRight(target.BaseURL, "/"),
-				url.QueryEscape(matrixURI))
-		}
-		body, err := json.Marshal(&ntfyMessage{
-			Title:    title,
-			Message:  msg.Text,
-			Tags:     tags,
-			Priority: priority,
-			Click:    click,
-		})
-		if err != nil {
-			log.Err(err).Msg("Failed to marshal ntfy message")
-			continue
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL, bytes.NewReader(body))
-		if err != nil {
-			log.Err(err).Msg("Failed to create ntfy request")
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if target.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+target.Token)
-		}
-		resp, err := pushClient.Do(req)
-		if err != nil {
-			log.Err(err).Str("ntfy_url", target.URL).Msg("Failed to send ntfy push")
-			continue
-		}
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			shouldDelete = true
-			log.Error().
-				Int("status", resp.StatusCode).
-				Str("ntfy_url", target.URL).
-				Msg("ntfy returned 404/410, marking registration as expired")
-		} else if resp.StatusCode >= 300 {
-			log.Error().
-				Int("status", resp.StatusCode).
-				Str("ntfy_url", target.URL).
-				Msg("Non-2xx status from ntfy")
-		} else {
-			log.Trace().
-				Int("status", resp.StatusCode).
-				Str("ntfy_url", target.URL).
-				Stringer("event_id", msg.EventID).
-				Msg("Sent ntfy push")
-		}
 		_ = resp.Body.Close()
 	}
 	return

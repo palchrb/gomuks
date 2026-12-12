@@ -18,7 +18,7 @@ import Client from "@/api/client.ts"
 import { getRoomAvatarThumbnailURL } from "@/api/media.ts"
 import type { RoomID } from "@/api/types"
 import { useEventAsState } from "@/util/eventdispatcher.ts"
-import { SpaceMenu, getModalStyleFromMouse } from "../menu"
+import { MenuPositioner, SpaceMenu } from "../menu"
 import { ModalContext } from "../modal"
 import UnreadCount from "./UnreadCount.tsx"
 import "./RoomList.css"
@@ -42,6 +42,9 @@ const Space = ({
 		return
 	}
 	const onContextMenu = (evt: React.MouseEvent<HTMLDivElement>) => {
+		if (evt.shiftKey) {
+			return
+		}
 		const realRoom = client.store.rooms.get(room.room_id)
 		const edgeStore = client.store.spaceEdges.get(room.room_id)
 		if (!realRoom || !edgeStore) {
@@ -50,11 +53,16 @@ const Space = ({
 			return
 		}
 		openModal({
-			content: <SpaceMenu
+			content: <MenuPositioner
+				x={evt.clientX}
+				y={evt.clientY}
+				anchor="click"
+				Child={SpaceMenu}
 				room={roomStore}
 				space={edgeStore}
-				style={getModalStyleFromMouse(evt, SpaceMenu.height + edgeStore.childSpaces.size * 40)}
+				onClick={onClick}
 			/>,
+			noHistory: true,
 		})
 		evt.preventDefault()
 	}

@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import React, { JSX, use, useEffect, useRef, useState } from "react"
 import type { MediaEncodingOptions } from "@/api/types"
+import ClientContext from "@/ui/ClientContext.ts"
 import { ModalCloseContext } from "@/ui/modal"
 import { isMobileDevice } from "@/util/ismobile.ts"
 import "./MediaUploadDialog.css"
@@ -56,6 +57,9 @@ interface dimensions {
 const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }: MediaUploadDialogProps) => {
 	const videoRef = useRef<HTMLVideoElement>(null)
 	const [name, setName] = useState(file.name)
+	// Transcoding needs ffmpeg, which only the server build has. Targets that
+	// need it are left out rather than offered and then ignored.
+	const canTranscode = !use(ClientContext)!.rpc.rpcMediaUpload
 	const needsVoiceReenc = isVoice && file.type !== voiceMimeType
 	const initialReencTarget = nonEncodableSources.includes(file.type)
 		? "image/jpeg"
@@ -66,7 +70,8 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 	const [jpegQuality, setJPEGQuality] = useState(80)
 	const [resizeSlider, setResizeSlider] = useState(100)
 	const [origDimensions, setOrigDimensions] = useState<dimensions | null>(null)
-	const [noEncrypt, setNoEncrypt] = useState(false)
+	const [encrypt, setEncrypt] = useState(isEncrypted)
+	const [sendAsFile, setSendAsFile] = useState(false)
 	const closeModal = use(ModalCloseContext)
 	let previewContent: JSX.Element | null = null
 	let reencTargets: string[] | null = null
@@ -84,6 +89,7 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 			})
 		}
 	}, [file, blobURL])
+	let isFile = false
 	if (file.type.startsWith("image/")) {
 		previewContent = <img src={blobURL} alt={file.name} />
 		if (imageReencSources.includes(file.type)) {
@@ -98,12 +104,17 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 		previewContent = <video controls onLoadedMetadata={videoMetaLoaded} ref={videoRef}>
 			<source src={blobURL} type={file.type} />
 		</video>
-		reencTargets = videoReencTargets
+		reencTargets = canTranscode ? videoReencTargets : null
 	} else if (file.type.startsWith("audio/")) {
-		reencTargets = isVoice ? voiceReencTargets : audioReencTargets
+		// A voice recording only needs repackaging, which both builds can do,
+		// and ogg/opus is the only target offered for it anyway. Converting
+		// some other audio file needs an encoder.
+		reencTargets = isVoice ? voiceReencTargets : canTranscode ? audioReencTargets : null
 		previewContent = <audio controls>
 			<source src={blobURL} type={file.type} />
 		</audio>
+	} else {
+		isFile = true
 	}
 	const submit = (evt: React.FormEvent) => {
 		evt.preventDefault()
@@ -113,8 +124,9 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 			resize_width: resizeSlider !== 100 ? resizedWidth : undefined,
 			resize_height: resizeSlider !== 100 ? resizedHeight : undefined,
 			resize_percent: resizeSlider,
-			_no_encrypt: noEncrypt,
+			_encrypt: encrypt,
 			voice_message: isVoice,
+			force_file: sendAsFile,
 		})
 		closeModal()
 	}
@@ -144,7 +156,28 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 				{origDimensions ? `${resizedWidth}×${resizedHeight}` : null}
 			</div>
 
-			{reencTargets && <>
+			<div className="meta-key">Send as file</div>
+			<div className="meta-value">
+				<input
+					type="checkbox"
+					checked={sendAsFile || isFile}
+					id="checkbox-send-as-file"
+					disabled={isFile}
+					onChange={evt => setSendAsFile(evt.target.checked)}
+				/>
+			</div>
+
+			<label htmlFor="checkbox-encrypt" className="meta-key">Encrypt</label>
+			<div className="meta-value">
+				<input
+					type="checkbox"
+					checked={encrypt}
+					id="checkbox-encrypt"
+					onChange={evt => setEncrypt(evt.target.checked)}
+				/>
+			</div>
+
+			{reencTargets ? <>
 				<label htmlFor="select-reenc-type" className="meta-key">Re-encode</label>
 				<div className="meta-value meta-value-long">
 					<select value={reencTarget} id="select-reenc-type" onChange={evt => {
@@ -164,6 +197,9 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 						max={100}
 						value={resizeSlider}
 						id="slider-resize"
+						list="slider-resize-datalist"
+						onWheel={evt => setResizeSlider(prev =>
+							Math.min(100, Math.max(1, prev - Math.sign(evt.deltaY))))}
 						onChange={evt => {
 							setResizeSlider(parseInt(evt.target.value))
 							if (reencTarget === "") {
@@ -171,9 +207,14 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 							}
 						}}
 					/>
+					<datalist id="slider-resize-datalist">
+						<option value={25} label="25%" />
+						<option value={50} label="50%" />
+						<option value={75} label="75%" />
+					</datalist>
 					<span>{resizeSlider}%</span>
 				</div>
-			</>}
+			</> : null}
 
 			{(reencTarget === "image/jpeg" || reencTarget === "image/webp") && <>
 				<label htmlFor="slider-reenc-quality" className="meta-key">Quality</label>
@@ -187,18 +228,6 @@ const MediaUploadDialog = ({ file, blobURL, doUploadFile, isEncrypted, isVoice }
 						onChange={evt => setJPEGQuality(parseInt(evt.target.value))}
 					/>
 					<span>{jpegQuality === 101 ? "Lossless" : `${jpegQuality}%`}</span>
-				</div>
-			</>}
-
-			{isEncrypted && <>
-				<label htmlFor="checkbox-no-encrypt" className="meta-key">Don't encrypt</label>
-				<div className="meta-value meta-value-long">
-					<input
-						type="checkbox"
-						checked={noEncrypt}
-						id="checkbox-no-encrypt"
-						onChange={evt => setNoEncrypt(evt.target.checked)}
-					/>
 				</div>
 			</>}
 		</div>

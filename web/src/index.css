@@ -1,9 +1,14 @@
 :root {
 	color-scheme: light;
-	--font-stack: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-	--monospace-font-stack: "Fira Code", monospace;
+	--font-stack: "Inter", sans-serif;
+	--letter-spacing: -0.0044em;
+	--font-feature-settings: "cv05"; /* tail for l */
+	--monospace-font-feature-settings: "cv02", "ss03"; /* alternate g for inter consistency and alternate & */
+	--monospace-font-stack: "Fira Code VF", "Fira Code", monospace;
+	--monospace-letter-spacing: -0.0088em;
 
 	--window-top-margin: env(safe-area-inset-top, 0px);
+	--window-bottom-margin: env(safe-area-inset-bottom, 0px);
 	--background-color: #fff;
 	--login-background-color: #eee;
 	--text-color: #000;
@@ -22,6 +27,7 @@
 	--primary-color: #00c853;
 	--primary-color-dark: #00b24a;
 	--error-color: red;
+	--error-text-color: darkred;
 
 	--border-color: #ccc;
 	--pill-background-color: #ccc;
@@ -31,6 +37,9 @@
 	--highlight-pill-text-color: #fff;
 	--button-hover-color: rgba(0, 0, 0, .2);
 	--light-hover-color: rgba(0, 0, 0, .1);
+	--own-reaction-background-color: rgba(0, 200, 83, .05);
+	--own-reaction-hover-color: rgba(0, 200, 83, .3);
+	--own-reaction-border-color: var(--primary-color);
 
 	--composer-background-color: #f0f0f0;
 
@@ -54,9 +63,12 @@
 	--modal-box-shadow-color: rgba(0, 0, 0, 0.1);
 	--popout-widget-box-shadow-color: rgba(0, 0, 0, 0.5);
 	--popout-header-size: 2rem;
+	--file-drop-background-color: rgba(255, 255, 255, .85);
 
 	--emoji-selected-border-color: #cec;
 	--image-pack-editor-selected-color: #cec;
+	--poll-vote-bar-background-color: var(--media-placeholder-default-background);
+	--poll-vote-bar-highlight-color: var(--primary-color-dark);
 
 	--unread-counter-text-color: var(--inverted-text-color);
 	--unread-counter-message-bg: rgba(0, 0, 0, 0.35);
@@ -87,15 +99,20 @@
 	--room-list-padding: .125rem;
 
 	--timeline-avatar-size: 2.5rem;
+	--timeline-avatar-margin: 2px;
+	--timeline-avatar-size-half: calc(var(--timeline-avatar-size) / 2 + var(--timeline-avatar-margin));
 	--timeline-avatar-gap: .5rem;
 	--timeline-avatar-total-size: calc(var(--timeline-avatar-size) + var(--timeline-avatar-gap));
-	--timeline-message-gap: .5rem;
-	--timeline-message-gap-same-sender: calc(var(--timeline-message-gap) / 2);
+	--timeline-message-gap: .25rem;
+	--timeline-message-gap-same-sender: 0;
 	--timeline-message-gap-small-event: 0;
 	--timeline-message-gap-same-thread: 0;
 	--timeline-sender-name-timestamp-gap: .25rem;
 	--timeline-sender-name-content-gap: 0;
-	--timeline-vertical-padding: 0;
+	--timeline-vertical-padding: .125rem;
+	--timeline-vertical-padding-small-event: 0;
+	--timeline-vertical-padding-same-sender: var(--timeline-vertical-padding);
+	--timeline-vertical-padding-small-thread: 0;
 	--timeline-horizontal-padding: 1.5rem;
 	--timeline-status-size: 4rem;
 
@@ -126,6 +143,7 @@
 		--primary-color: #00b24a;
 		--primary-color-dark: #00c853;
 		--error-color: red;
+		--error-text-color: pink;
 
 		--border-color: #222;
 		--pill-background-color: #222;
@@ -133,6 +151,8 @@
 		--url-preview-background-color: #222;
 		--button-hover-color: rgba(255, 255, 255, .2);
 		--light-hover-color: rgba(255, 255, 255, .1);
+		--own-reaction-background-color: rgba(0, 200, 83, .2);
+		--own-reaction-hover-color: rgba(0, 200, 83, .5);
 
 		--composer-background-color: #0a0a0a;
 
@@ -151,6 +171,7 @@
 
 		--modal-box-shadow-color: rgba(255, 255, 255, 0.04);
 		--popout-widget-box-shadow-color: rgba(255, 255, 255, 0.2);
+		--file-drop-background-color: rgba(0, 0, 0, .85);
 
 		--emoji-selected-border-color: #131;
 		--image-pack-editor-selected-color: #131;
@@ -179,8 +200,64 @@
 	}
 }
 
+/* The software keyboard covers the home indicator area, but iOS keeps
+   reporting the inset; see util/softkeyboard.ts. */
+html.keyboard-open {
+	--window-bottom-margin: 0px;
+}
+
+@font-face {
+	font-family: "Inter";
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url("fonts/Inter-Regular.woff2") format("woff2");
+}
+
+@font-face {
+	font-family: "Inter";
+	font-style: italic;
+	font-weight: 400;
+	font-display: swap;
+	src: url("fonts/Inter-Italic.woff2") format("woff2");
+}
+
+@font-face {
+	font-family: "Inter";
+	font-style: normal;
+	font-weight: 700;
+	font-display: swap;
+	src: url("fonts/Inter-Bold.woff2") format("woff2");
+}
+
+@font-face {
+	font-family: "Inter";
+	font-style: normal;
+	font-weight: 500;
+	font-display: swap;
+	src: url("fonts/Inter-Medium.woff2") format("woff2");
+}
+
+@font-face {
+	font-family: "Inter";
+	font-style: italic;
+	font-weight: 700;
+	font-display: swap;
+	src: url("fonts/Inter-BoldItalic.woff2") format("woff2");
+}
+
+@font-face {
+	font-family: 'Fira Code VF';
+	src: url('fonts/FiraCode-VF.woff2');
+	font-weight: 300 700;
+	font-display: swap;
+	font-style: normal;
+}
+
 body {
 	font-family: var(--font-stack);
+	font-feature-settings: var(--font-feature-settings);
+	letter-spacing: var(--letter-spacing);
 	margin: 0;
 	padding: 0;
 	background-color: var(--background-color);
@@ -197,8 +274,13 @@ html {
 }
 
 #root {
-	display: flex;
-	justify-content: center;
+	position: fixed;
+	inset: 0;
+}
+
+html, body, #root {
+	overflow: hidden;
+	overscroll-behavior-y: none;
 }
 
 main {
@@ -207,6 +289,8 @@ main {
 
 pre, code {
 	font-family: var(--monospace-font-stack);
+	font-feature-settings: var(--monospace-font-feature-settings);
+	letter-spacing: var(--monospace-letter-spacing);
 }
 
 input, textarea {
@@ -214,6 +298,8 @@ input, textarea {
 	background-color: inherit;
 	font-size: 1em;
 	font-family: var(--font-stack);
+	font-feature-settings: var(--font-feature-settings);
+	letter-spacing: var(--letter-spacing);
 }
 
 button, a.button, span.button {
@@ -229,6 +315,8 @@ button, a.button, span.button {
 	color: inherit;
 	/* Buttons sometimes have their own fonts? */
 	font-family: var(--font-stack);
+	font-feature-settings: var(--font-feature-settings);
+	letter-spacing: var(--letter-spacing);
 
 	&:hover, &:focus {
 		background-color: var(--button-hover-color);
@@ -246,6 +334,19 @@ button, a.button, span.button {
 
 		&:hover, &:focus {
 			background-color: var(--primary-color-dark);
+		}
+	}
+
+	&.thin-button {
+		padding: .5rem 1rem;
+	}
+
+	&.reset-button:not(:disabled) {
+		color: var(--error-color);
+
+		&:hover, &:focus {
+			background-color: var(--error-color);
+			color: var(--inverted-text-color);
 		}
 	}
 }
@@ -268,11 +369,17 @@ div.connection-error-wrapper {
 		border: 2px solid var(--error-color);
 		border-radius: .5rem;
 		margin-top: 2rem;
+		margin-inline: 1rem;
 		padding: 1rem;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
 		gap: 1rem;
+		/* The wasm build puts the backend's last log lines in the message. */
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		max-height: 80vh;
+		overflow-y: auto;
 	}
 }
 
@@ -302,4 +409,38 @@ a {
 
 .hidden {
 	display: none !important;
+}
+
+.bidi-isolate {
+	unicode-bidi: isolate;
+}
+
+div.storage-warning {
+	position: fixed;
+	bottom: 0;
+	left: 0;
+	right: 0;
+	z-index: 90;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 1rem;
+	padding: .5rem 1rem;
+	background-color: var(--background-color);
+	border-top: 2px solid var(--error-color);
+	font-size: .9rem;
+
+	> button {
+		flex-shrink: 0;
+	}
+}
+
+div.data-lost-notice {
+	max-width: 30rem;
+	margin: 0 auto 1rem;
+	padding: .75rem 1rem;
+	border: 2px solid var(--error-color);
+	border-radius: .5rem;
+	background-color: var(--background-color);
+	font-size: .9rem;
 }

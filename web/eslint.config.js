@@ -2,7 +2,7 @@ import js from "@eslint/js"
 import globals from "globals"
 import reactHooks from "eslint-plugin-react-hooks"
 import reactRefresh from "eslint-plugin-react-refresh"
-import pluginImport from "eslint-plugin-import"
+import pluginImport from "eslint-plugin-import-x"
 import tseslint from "typescript-eslint"
 
 export default tseslint.config(
@@ -11,7 +11,7 @@ export default tseslint.config(
 		extends: [js.configs.recommended, ...tseslint.configs.recommended],
 		files: ["**/*.{ts,tsx}"],
 		languageOptions: {
-			ecmaVersion: 2023,
+			ecmaVersion: 2025,
 			globals: globals.browser,
 			parserOptions: {
 				warnOnUnsupportedTypeScriptVersion: false,
@@ -98,6 +98,7 @@ export default tseslint.config(
 			"react-hooks/refs": "off",
 			"react-hooks/static-components": "off",
 			"react-hooks/purity": "off",
+			"@typescript-eslint/no-unused-vars": ["error", {ignoreRestSiblings: true}],
 		},
 	},
 )

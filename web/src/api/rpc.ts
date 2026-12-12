@@ -13,6 +13,12 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
+import type {
+	IRtcLivekitDelegateDelayedLeaveFromWidgetRequestData,
+	IRtcLivekitDelegateDelayedLeaveFromWidgetResponseData,
+	IRtcLivekitGetTokenFromWidgetRequestData,
+	IRtcLivekitGetTokenFromWidgetResponseData,
+} from "matrix-widget-api"
 import { CachedEventDispatcher, EventDispatcher } from "../util/eventdispatcher.ts"
 import { CancellablePromise } from "../util/promise.ts"
 import {
@@ -21,41 +27,62 @@ import {
 	Direction,
 	EventContextResponse,
 	EventID,
+	EventRowID,
 	EventType,
+	GetLocalAliasesResponse,
+	GetMentionsResponse,
+	GetOwnDevicesResponse,
+	GetProfileResponse,
 	JSONValue,
+	KeyRestoreProgress,
+	LocalSearchParams,
 	LoginFlowsResponse,
 	LoginRequest,
 	ManualPaginationResponse,
+	MediaEncodingOptions,
 	MediaMessageEventContent,
 	MembershipAction,
 	Mentions,
 	MessageEventContent,
 	MutualRoomsResponse,
+	OAuthAuthorizationState,
+	OAuthClientMetadata,
+	OAuthClientMetadataRequest,
+	OAuthDeviceCodeResponse,
+	OAuthExchangeTokenParams,
+	OAuthGenerateDeviceCodeParams,
+	OAuthGetAuthorizationURLParams,
 	PaginationResponse,
 	ProfileEncryptionInfo,
+	PushRuleKind,
+	PutPushRuleRequest,
 	RPCCommand,
 	RPCEvent,
 	RawDBEvent,
 	ReceiptType,
+	RecoveryKeyResponse,
 	RelatesTo,
 	RelationType,
 	ReqCreateRoom,
 	ResolveAliasResponse,
+	RespCapabilities,
 	RespCreateRoom,
 	RespMediaConfig,
 	RespOpenIDToken,
+	RespRTCTransports,
 	RespRoomJoin,
+	RespSendEvent,
 	RespSpaceHierarchy,
 	RespTurnServer,
 	RoomAlias,
 	RoomID,
 	RoomStateGUID,
 	RoomSummary,
+	ServerSearchParams,
 	TimelineRowID,
 	URLPreview,
 	UnreadType,
 	UserID,
-	UserProfile,
 } from "./types"
 
 export interface ConnectionEvent {
@@ -86,6 +113,11 @@ export default abstract class RPCClient {
 	public readonly connect: CachedEventDispatcher<ConnectionEvent> = new CachedEventDispatcher()
 	public readonly event: EventDispatcher<RPCEvent> = new EventDispatcher()
 	public readonly rpcMediaUpload: boolean = false
+	// Whether key backup restore is available as an RPC command (wasm) instead of an HTTP endpoint.
+	public readonly rpcKeyRestore: boolean = false
+	// Whether URL previews and key export/import are RPC commands (wasm) rather than HTTP endpoints.
+	public readonly rpcServerCommands: boolean = false
+	public getCachedServerTimestamp?: () => number | undefined
 	protected readonly pendingRequests: Map<number, {
 		resolve: (data: unknown) => void,
 		reject: (err: Error) => void
@@ -130,33 +162,40 @@ export default abstract class RPCClient {
 		return this.#requestIDCounter++
 	}
 
-	// eslint-disable-next-line @typescript-eslint/no-unused-vars
-	async uploadMedia(_file: Blob, _filename: string, _encrypt: boolean): Promise<MediaMessageEventContent> {
+	async uploadMedia(
+		// eslint-disable-next-line @typescript-eslint/no-unused-vars
+		_file: Blob, _filename: string, _encrypt: boolean, _encodingOpts?: MediaEncodingOptions,
+	): Promise<MediaMessageEventContent> {
 		throw new Error("Media upload not supported by this RPC client")
 	}
 
-	async doAuth(signal: AbortSignal): Promise<boolean> {
-		try {
-			const resp = await fetch(`_gomuks/auth?secure=${window.isSecureContext}`, {
-				method: "POST",
-				signal,
-			})
+	async doAuth(signal?: AbortSignal): Promise<void> {
+		const resp = await fetch(`_gomuks/auth?secure=${window.isSecureContext}`, {
+			method: "POST",
+			signal,
+		})
+		if (!resp.ok) {
 			let body = ""
 			try {
 				body = (await resp.text()).trim()
 			} catch {}
-			const authFailPrefix = `Authentication failed: ${resp.status} ${resp.statusText}`
-			if (!resp.ok && !signal.aborted) {
-				this.connect.emit({
-					connected: false,
-					reconnecting: false,
-					error: [authFailPrefix, body].filter(x => !!x).join(" - "),
-				})
-				return false
+			let errMsg = `Authentication failed: ${resp.status} ${resp.statusText}`
+			if (body) {
+				errMsg += ` - ${body}`
 			}
+			throw new Error(errMsg)
+		}
+	}
+
+	async tryAuth(signal: AbortSignal): Promise<boolean> {
+		try {
+			await this.doAuth(signal)
 			return true
 		} catch (err) {
-			this.connect.emit({ connected: false, reconnecting: false, error: `Authentication failed: ${err}` })
+			if (!signal.aborted) {
+				const errStr = err instanceof Error ? err.message : String(err)
+				this.connect.emit({ connected: false, reconnecting: false, error: errStr })
+			}
 			return false
 		}
 	}
@@ -185,6 +224,22 @@ export default abstract class RPCClient {
 
 	logout(): Promise<void> {
 		return this.request("logout", {})
+	}
+
+	restoreKeyBackup(room_id?: RoomID): Promise<KeyRestoreProgress> {
+		return this.request("restore_key_backup", { room_id })
+	}
+
+	getURLPreview(url: string, encrypt: boolean): Promise<URLPreview> {
+		return this.request("get_url_preview", { url, encrypt })
+	}
+
+	exportKeys(passphrase: string, room_id?: RoomID): Promise<string> {
+		return this.request("export_keys", { passphrase, room_id })
+	}
+
+	importKeys(passphrase: string, exportData: string): Promise<{ imported: number, total: number }> {
+		return this.request("import_keys", { passphrase, export: exportData })
 	}
 
 	sendMessage(params: SendMessageParams): Promise<RawDBEvent | null> {
@@ -219,7 +274,7 @@ export default abstract class RPCClient {
 		return this.request("report_event", { room_id, event_id, reason })
 	}
 
-	redactEvent(room_id: RoomID, event_id: EventID, reason: string): Promise<void> {
+	redactEvent(room_id: RoomID, event_id: EventID, reason: string): Promise<RespSendEvent> {
 		return this.request("redact_event", { room_id, event_id, reason })
 	}
 
@@ -256,7 +311,7 @@ export default abstract class RPCClient {
 		return this.request("set_typing", { room_id, timeout })
 	}
 
-	getProfile(user_id: UserID): Promise<UserProfile> {
+	getProfile(user_id: UserID): Promise<GetProfileResponse> {
 		return this.request("get_profile", { user_id })
 	}
 
@@ -272,8 +327,16 @@ export default abstract class RPCClient {
 		return this.request("get_profile_encryption_info", { user_id })
 	}
 
+	getOwnDevices(): Promise<GetOwnDevicesResponse> {
+		return this.request("get_own_devices", {})
+	}
+
 	trackUserDevices(user_id: UserID): Promise<ProfileEncryptionInfo> {
 		return this.request("track_user_devices", { user_id })
+	}
+
+	resetMasterKeyTOFU(user_id: UserID, master_key: string): Promise<ProfileEncryptionInfo> {
+		return this.request("reset_master_key_tofu", { user_id, master_key })
 	}
 
 	ensureGroupSessionShared(room_id: RoomID): Promise<void> {
@@ -302,8 +365,14 @@ export default abstract class RPCClient {
 		return this.request("get_event", { room_id, event_id, unredact })
 	}
 
-	getRelatedEvents(room_id: RoomID, event_id: EventID, relation_type?: RelationType): Promise<RawDBEvent[]> {
-		return this.request("get_related_events", { room_id, event_id, relation_type })
+	getEventByRowID(event_rowid: EventRowID): Promise<RawDBEvent> {
+		return this.request("get_event_by_rowid", { event_rowid })
+	}
+
+	getRelatedEvents(
+		room_id: RoomID, event_id: EventID, relation_type?: RelationType, event_type?: EventType,
+	): Promise<RawDBEvent[]> {
+		return this.request("get_related_events", { room_id, event_id, relation_type, event_type })
 	}
 
 	getStickyEvents(room_id: RoomID): Promise<RawDBEvent[]> {
@@ -315,7 +384,7 @@ export default abstract class RPCClient {
 		type: UnreadType = UnreadType.Highlight,
 		limit: number = 50,
 		room_id: RoomID | undefined = undefined,
-	): Promise<RawDBEvent[]> {
+	): Promise<GetMentionsResponse> {
 		return this.request("get_mentions", { max_timestamp, type, limit, room_id })
 	}
 
@@ -330,6 +399,14 @@ export default abstract class RPCClient {
 		{ limit = 50, threadRoot }: { limit?: number, threadRoot?: EventID } = {},
 	): Promise<ManualPaginationResponse> {
 		return this.request("paginate_manual", { room_id, since, direction, limit, thread_root: threadRoot })
+	}
+
+	searchLocal(params: LocalSearchParams): CancellablePromise<ManualPaginationResponse> {
+		return this.request("search_local", params)
+	}
+
+	searchServer(params: ServerSearchParams): CancellablePromise<ManualPaginationResponse> {
+		return this.request("search_server", params)
 	}
 
 	paginate(
@@ -373,12 +450,43 @@ export default abstract class RPCClient {
 		return this.request("create_room", request)
 	}
 
+	getCapabilities(): Promise<RespCapabilities> {
+		return this.request("get_capabilities", {})
+	}
+
 	muteRoom(room_id: RoomID, muted: boolean): Promise<boolean> {
 		return this.request("mute_room", { room_id, muted })
 	}
 
+	updatePushRule(kind: PushRuleKind, rule_id: string, action: "enable" | "disable" | "delete"): Promise<void>
+	updatePushRule(
+		kind: PushRuleKind, rule_id: string, action: "put" | "put_actions", new_content: PutPushRuleRequest,
+	): Promise<void>
+	updatePushRule(
+		kind: PushRuleKind,
+		rule_id: string,
+		action: "enable" | "disable" | "delete" | "put" | "put_actions",
+		new_content?: PutPushRuleRequest,
+	): Promise<void> {
+		const actions = action === "put_actions" ? new_content?.actions || [] : undefined
+		new_content = action === "put" ? new_content : undefined
+		return this.request("update_push_rule", { kind, rule_id, action, new_content, actions })
+	}
+
 	resolveAlias(alias: RoomAlias): Promise<ResolveAliasResponse> {
 		return this.request("resolve_alias", { alias })
+	}
+
+	getLocalAliases(room_id: RoomID): Promise<GetLocalAliasesResponse> {
+		return this.request("get_local_aliases", { room_id })
+	}
+
+	createAlias(alias: RoomAlias, room_id: RoomID, delete_first: boolean = false): Promise<void> {
+		return this.request("create_alias", { alias, room_id, delete_first })
+	}
+
+	deleteAlias(alias: RoomAlias): Promise<void> {
+		return this.request("delete_alias", { alias })
 	}
 
 	discoverHomeserver(user_id: UserID): Promise<ClientWellKnown> {
@@ -387,6 +495,28 @@ export default abstract class RPCClient {
 
 	getLoginFlows(homeserver_url: string): Promise<LoginFlowsResponse> {
 		return this.request("get_login_flows", { homeserver_url })
+	}
+
+	oauthRegisterClient(
+		homeserver_url: string, metadata: OAuthClientMetadataRequest,
+	): Promise<OAuthClientMetadata> {
+		return this.request("oauth_register_client", { homeserver_url, ...metadata })
+	}
+
+	oauthGetAuthorizationURL(params: OAuthGetAuthorizationURLParams): Promise<OAuthAuthorizationState> {
+		return this.request("oauth_get_authorization_url", params)
+	}
+
+	oauthExchangeToken(params: OAuthExchangeTokenParams): Promise<void> {
+		return this.request("oauth_exchange_token", params)
+	}
+
+	oauthGenerateDeviceCode(params: OAuthGenerateDeviceCodeParams): Promise<OAuthDeviceCodeResponse> {
+		return this.request("oauth_generate_device_code", params)
+	}
+
+	oauthPollDeviceCode(homeserver_url: string, device_code: string, client_id?: string): Promise<void> {
+		return this.request("oauth_poll_device_code", { homeserver_url, device_code, client_id })
 	}
 
 	login(homeserver_url: string, username: string, password: string): Promise<void> {
@@ -401,6 +531,14 @@ export default abstract class RPCClient {
 		return this.request("verify", { recovery_key })
 	}
 
+	generateRecoveryKey(passphrase?: string): Promise<RecoveryKeyResponse> {
+		return this.request("generate_recovery_key", { passphrase })
+	}
+
+	resetEncryption(key: RecoveryKeyResponse, account_password?: string): Promise<void> {
+		return this.request("reset_encryption", { ...key, account_password })
+	}
+
 	requestOpenIDToken(): Promise<RespOpenIDToken> {
 		return this.request("request_openid_token", {})
 	}
@@ -411,6 +549,22 @@ export default abstract class RPCClient {
 
 	getTurnServers(): Promise<RespTurnServer> {
 		return this.request("get_turn_servers", {})
+	}
+
+	getRTCTransports(): Promise<RespRTCTransports> {
+		return this.request("get_rtc_transports", {})
+	}
+
+	rtcLivekitGetToken(
+		req: IRtcLivekitGetTokenFromWidgetRequestData,
+	): Promise<IRtcLivekitGetTokenFromWidgetResponseData> {
+		return this.request("rtc_livekit_get_token", req)
+	}
+
+	rtcLivekitDelegateDelayedLeave(
+		req: IRtcLivekitDelegateDelayedLeaveFromWidgetRequestData,
+	): Promise<IRtcLivekitDelegateDelayedLeaveFromWidgetResponseData> {
+		return this.request("rtc_livekit_delegate_delayed_leave", req)
 	}
 
 	getMediaConfig(): Promise<RespMediaConfig> {

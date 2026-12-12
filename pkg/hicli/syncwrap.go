@@ -28,6 +28,7 @@ type contextKey int
 
 const (
 	syncContextKey contextKey = iota
+	eventDecryptionLockContextKey
 )
 
 var isDatabaseBusyError = func(error) bool {
@@ -37,22 +38,31 @@ var isDatabaseBusyError = func(error) bool {
 func (h *hiSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, since string) error {
 	c := (*HiClient)(h)
 	c.lastSync = time.Now()
+	defer logSyncSize(ctx, resp, since, c.lastSync)
 	if since != "" {
 		ctx = context.WithValue(ctx, syncContextKey, &syncContext{evt: &jsoncmd.SyncComplete{
-			Since:        &since,
-			Rooms:        make(map[id.RoomID]*jsoncmd.SyncRoom, len(resp.Rooms.Join)),
-			InvitedRooms: make([]*database.InvitedRoom, 0, len(resp.Rooms.Invite)),
-			LeftRooms:    make([]id.RoomID, 0, len(resp.Rooms.Leave)),
+			Since:           &since,
+			Rooms:           make(map[id.RoomID]*jsoncmd.SyncRoom, len(resp.Rooms.Join)),
+			InvitedRooms:    make([]*database.InvitedRoom, 0, len(resp.Rooms.Invite)),
+			LeftRooms:       make([]id.RoomID, 0, len(resp.Rooms.Leave)),
+			ServerTimestamp: time.Now().UnixMilli(),
 		}})
 	}
-	err := c.preProcessSyncResponse(ctx, resp, since)
-	if err != nil {
-		return err
-	}
+	hasEncrypted := c.preProcessSyncResponse(ctx, resp)
 	for i := 0; ; i++ {
-		err = c.DB.DoTxn(ctx, nil, func(ctx context.Context) error {
-			return c.processSyncResponse(ctx, resp, since)
-		})
+		doProcessTxn := func(ctx context.Context) error {
+			return c.DB.DoTxn(ctx, nil, func(ctx context.Context) error {
+				return c.processSyncResponse(ctx, resp, since)
+			})
+		}
+		var err error
+		if hasEncrypted || c.SingleConnectionDB {
+			// With a single database connection the lock must come before the
+			// transaction even without encrypted events; see SingleConnectionDB.
+			err = c.withEventDecryptionLock(ctx, "", false, doProcessTxn)
+		} else {
+			err = doProcessTxn(ctx)
+		}
 		if i < 24 && isDatabaseBusyError(err) {
 			zerolog.Ctx(ctx).Warn().Err(err).Msg("Database is busy, retrying")
 			c.markSyncErrored(err, false)
@@ -69,9 +79,42 @@ func (h *hiSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, 
 	return nil
 }
 
+// Catch-up syncs larger than this, or slower to process, are logged at info
+// level, so the cost of catching up after a long absence can be measured
+// without debug logging. Long polls that return a few events stay at debug.
+const (
+	bigSyncEvents      = 200
+	slowSyncProcessing = time.Second
+)
+
+func logSyncSize(ctx context.Context, resp *mautrix.RespSync, since string, start time.Time) {
+	var timelineEvents, stateEvents, limitedRooms int
+	for _, room := range resp.Rooms.Join {
+		timelineEvents += len(room.Timeline.Events)
+		stateEvents += len(room.State.Events)
+		if room.Timeline.Limited {
+			limitedRooms++
+		}
+	}
+	duration := time.Since(start)
+	level := zerolog.DebugLevel
+	if timelineEvents >= bigSyncEvents || duration >= slowSyncProcessing {
+		level = zerolog.InfoLevel
+	}
+	zerolog.Ctx(ctx).WithLevel(level).
+		Bool("initial", since == "").
+		Int("joined_rooms", len(resp.Rooms.Join)).
+		Int("limited_rooms", limitedRooms).
+		Int("timeline_events", timelineEvents).
+		Int("state_events", stateEvents).
+		Int("to_device_events", len(resp.ToDevice.Events)).
+		Dur("processing_duration", duration).
+		Msg("Processed sync response")
+}
+
 func (h *hiSyncer) OnFailedSync(_ *mautrix.RespSync, err error) (time.Duration, error) {
 	c := (*HiClient)(h)
-	if errors.Is(err, mautrix.MUnknownToken) {
+	if errors.Is(err, mautrix.MUnknownToken) || errors.Is(err, mautrix.ErrOAuthInvalidGrant) {
 		return 0, err
 	}
 	c.syncErrors++
@@ -85,7 +128,7 @@ func (h *hiSyncer) OnFailedSync(_ *mautrix.RespSync, err error) (time.Duration, 
 }
 
 func (h *hiSyncer) GetFilterJSON(_ id.UserID) *mautrix.Filter {
-	if !h.Verified {
+	if !h.VerificationState.IsVerified {
 		return &mautrix.Filter{
 			Presence: &mautrix.FilterPart{
 				NotRooms: []id.RoomID{"*"},

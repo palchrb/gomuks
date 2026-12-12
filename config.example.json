@@ -1,0 +1,11 @@
+{
+	"preferences": {
+		"show_membership_events": false,
+		"show_hidden_events": false
+	},
+	"wasm": {
+		"memory_limit_mb": 512,
+		"gc_ballast_mb": 64,
+		"log_level": "info"
+	}
+}

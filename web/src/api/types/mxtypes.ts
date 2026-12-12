@@ -30,6 +30,7 @@ export type RoomVersion =
 export type RoomType = "" |
 	"m.space" |
 	"support.feline.policy.lists.msc.v1" |
+	"m.policy" |
 	"org.matrix.msc3417.call" |
 	"fi.mau.msc2545.image_pack"
 export type RelationType = "m.annotation" | "m.reference" | "m.replace" | "m.thread"
@@ -309,12 +310,21 @@ export interface TextMessageEventContent extends BaseMessageEventContent {
 	msgtype: "m.text" | "m.notice" | "m.emote"
 }
 
+type MediaMessageType = "m.sticker" | "m.image" | "m.file" | "m.audio" | "m.video"
+
 export interface MediaMessageEventContent extends BaseMessageEventContent {
-	msgtype: "m.sticker" | "m.image" | "m.file" | "m.audio" | "m.video"
+	msgtype: MediaMessageType
+	itemtype?: MediaMessageType
 	filename?: string
 	url?: ContentURI
 	file?: EncryptedFile
 	info?: MediaInfo
+}
+
+export interface GalleryMessageEventContent extends BaseMessageEventContent {
+	msgtype: "m.gallery" | "dm.filament.gallery"
+	itemtypes?: MediaMessageEventContent[]
+	items?: MediaMessageEventContent[]
 }
 
 export interface ReactionEventContent {
@@ -370,7 +380,38 @@ export interface LocationMessageEventContent extends BaseMessageEventContent {
 	}
 }
 
-export type MessageEventContent = TextMessageEventContent | MediaMessageEventContent | LocationMessageEventContent
+export type MessageEventContent =
+	TextMessageEventContent | MediaMessageEventContent | LocationMessageEventContent | GalleryMessageEventContent
+
+export interface LegacyMSC1767Text {
+	"org.matrix.msc1767.text"?: string
+	"org.matrix.msc1767.message"?: {
+		mimetype?: string
+		body: string
+	}[]
+}
+
+export type PollKind = "org.matrix.msc3381.poll.disclosed" | "org.matrix.msc3381.poll.undisclosed"
+
+export interface PollOption extends LegacyMSC1767Text {
+	id: string
+}
+
+export interface PollStartEventContent extends LegacyMSC1767Text {
+	"org.matrix.msc3381.poll.start": {
+		answers: PollOption[]
+		kind: PollKind
+		max_selections: number
+		question: LegacyMSC1767Text
+	}
+}
+
+export interface PollResponseEventContent {
+	"m.relates_to": RelatesTo
+	"org.matrix.msc3381.poll.response": {
+		answers: string[]
+	}
+}
 
 export type ImagePackUsage = "emoticon" | "sticker"
 
@@ -391,8 +432,12 @@ export interface ImagePack {
 	}
 }
 
+export interface ImagePackRoomMeta {
+	"fi.mau.msc4377.order"?: number
+}
+
 export interface ImagePackRooms {
-	rooms: Record<RoomID, Record<string, Record<string, never>>>
+	rooms: Record<RoomID, Record<string, ImagePackRoomMeta>>
 }
 
 export interface ElementRecentEmoji {
@@ -445,6 +490,10 @@ export interface RespRoomJoin {
 	room_id: RoomID
 }
 
+export interface RespSendEvent {
+	event_id: EventID
+}
+
 export interface RespOpenIDToken {
 	access_token: string
 	expires_in: number
@@ -488,7 +537,130 @@ export interface RespTurnServer {
 	uris: string[]
 }
 
+export interface RespRTCTransports {
+	rtc_transports: {
+		type: "livekit"
+		livekit_service_url?: string
+	}[]
+}
+
 export interface RespMediaConfig {
 	"m.upload.size": number
 	[key: string]: unknown
+}
+
+export interface BooleanCapability {
+	enabled: boolean
+}
+
+export interface RoomVersionsCapability {
+	default: RoomVersion
+	available: {[key in RoomVersion]: "stable" | "unstable"},
+}
+
+export interface AccountModerationCapability {
+	lock?: boolean
+	suspend?: boolean
+}
+
+export interface WebPushCapability {
+	enabled: boolean
+	vapid: string
+}
+
+export interface Capabilities {
+	"m.room_versions"?: RoomVersionsCapability
+	"m.change_password"?: BooleanCapability
+	"m.set_displayname"?: BooleanCapability
+	"m.set_avatar_url"?: BooleanCapability
+	"m.3pid_changes"?: BooleanCapability
+	"m.get_login_token"?: BooleanCapability
+	"org.matrix.msc4174.webpush"?: WebPushCapability
+	"uk.timedout.msc4323"?: AccountModerationCapability
+}
+
+export interface RespCapabilities {
+	capabilities: Capabilities
+}
+
+export type PushRuleKind = "override" | "content" | "sender" | "room" | "underride"
+
+export interface PushRulesEventContent {
+	global: {
+		override: RidePushRule
+		content: ContentPushRule
+		sender: SenderPushRule
+		room: RoomPushRule
+		underride: RidePushRule
+	}
+}
+
+interface BasePushRule {
+	rule_id: string
+	default: boolean
+	enabled: boolean
+	actions: PushRuleAction[]
+}
+
+export interface RidePushRule extends BasePushRule {
+	conditions: PushRuleCondition[]
+}
+
+export interface SenderPushRule extends BasePushRule {
+	rule_id: UserID
+}
+
+export interface RoomPushRule extends BasePushRule {
+	rule_id: RoomID
+}
+
+export interface ContentPushRule extends BasePushRule {
+	pattern: string
+}
+
+export type PushRule = RidePushRule | SenderPushRule | RoomPushRule | ContentPushRule
+
+export type PushRuleCondition = {
+	kind: "event_match"
+	key: string
+	pattern: string
+} | {
+	kind: "event_property_is" | "event_property_contains"
+	key: string
+	value: string | number | boolean | null
+} | {
+	kind: "contains_display_name"
+} | {
+	kind: "room_member_count"
+	is: string
+} | {
+	kind: "sender_notification_permission"
+	key: string
+}
+
+export type UnknownPushRuleCondition = PushRuleCondition | {
+	kind: string
+	[key: string]: unknown
+}
+
+export type PushRuleAction = "notify" | {
+	set_tweak: "sound"
+	value: string
+} | {
+	set_tweak: "highlight"
+	value?: boolean
+}
+
+export interface PutPushRuleRequest {
+	actions: PushRuleAction[]
+	conditions?: UnknownPushRuleCondition[]
+	pattern?: string
+}
+
+export interface JoinRulesEventContent {
+	join_rule: JoinRule
+	allow?: {
+		type: "m.room_membership"
+		room_id: RoomID
+	}[]
 }

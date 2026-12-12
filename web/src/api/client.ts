@@ -14,28 +14,45 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import type { MouseEvent } from "react"
+import { addSubscriptionOrders, reorderSubscription, subscribedPackCount } from "@/util/emoji"
+import { CancellablePromise } from "@/util/promise.ts"
+import { getDisplayname } from "@/util/validation.ts"
 import { CachedEventDispatcher, NonNullCachedEventDispatcher } from "../util/eventdispatcher.ts"
+import { getAvatarThumbnailURL, getRoomAvatarURL } from "./media.ts"
 import RPCClient, { SendMessageParams } from "./rpc.ts"
+import SSEClient from "./sseclient.ts"
 import { RoomStateStore, StateStore, WidgetListener, fakeGomuksSender } from "./statestore"
+import { getTabsAPI } from "./tabs.ts"
 import {
+	Capabilities,
 	ClientState,
 	ElementRecentEmoji,
 	EventID,
+	EventRowID,
 	EventType,
 	GomuksAndroidMessageToWeb,
 	ImagePackRooms,
+	LocalSearchParams,
+	MemDBEvent,
 	RPCEvent,
 	RawDBEvent,
 	RelationType,
 	RoomID,
 	RoomStateGUID,
+	ServerSearchParams,
 	SyncStatus,
 	UnreadType,
 	UserID,
+	UserProfile,
 } from "./types"
+import WasmClient from "./wasmclient.ts"
+
+export const HAD_ACCOUNT_KEY = "gomuks_wasm_had_account"
+export const DATA_LOST_KEY = "gomuks_wasm_data_lost"
 
 export default class Client {
 	readonly state = new CachedEventDispatcher<ClientState>()
+	readonly profile = new NonNullCachedEventDispatcher<UserProfile>({})
 	readonly syncStatus = new NonNullCachedEventDispatcher<SyncStatus>({ type: "waiting", error_count: 0 })
 	readonly initComplete = new NonNullCachedEventDispatcher<boolean>(false)
 	readonly store = new StateStore()
@@ -43,22 +60,96 @@ export default class Client {
 	#stateRequestPromise: Promise<void> | null = null
 	#gcInterval: ReturnType<typeof setInterval> | undefined
 	#toDeviceRequested = false
+	passwordCache?: string
+	readonly capabilities = new CachedEventDispatcher<Capabilities>()
+	#capabilitiesRequest?: Promise<Capabilities> | null = null
 
 	constructor(readonly rpc: RPCClient) {
+		this.rpc.getCachedServerTimestamp = () => this.store.serverTimestamp
 		this.rpc.event.listen(this.#handleEvent)
-		this.rpc.connect.listen(() => this.initComplete.emit(false))
+		this.rpc.connect.listen(() => {
+			this.initComplete.emit(false)
+			this.store.clearTyping()
+		})
 		this.store.accountDataSubs.getSubscriber("im.ponies.emote_rooms")(() =>
-			queueMicrotask(() => this.#handleEmoteRoomsChange()))
+			queueMicrotask(() => this.#handleEmoteRoomsChange(true)))
+		this.store.accountDataSubs.getSubscriber("m.image_pack.rooms")(() =>
+			queueMicrotask(() => this.#handleEmoteRoomsChange(false)))
+
+		const notifListener = getTabsAPI()?.setNotificationCount
+		if (notifListener) {
+			this.store.homeSpace.counts.listen(counts => {
+				if (this.initComplete.current) {
+					notifListener(counts.unread_highlights || counts.unread_notifications)
+				}
+			})
+			this.initComplete.listen(complete => {
+				if (complete) {
+					const counts = this.store.homeSpace.counts.current
+					notifListener(counts.unread_highlights || counts.unread_notifications)
+				}
+			})
+		}
+		this.state.listen(state => {
+			if (state.is_logged_in) {
+				this.profile.emit({
+					displayname: state.displayname,
+					avatar_url: state.avatar_url,
+				})
+			}
+			this.#trackLocalDataLoss(state)
+		})
+	}
+
+	#loggingOut = false
+
+	// In the wasm build the browser can evict the database. When the backend
+	// then reports "not logged in" although this browser had an account,
+	// drop the stale room list cache and leave a note for the login screen.
+	#trackLocalDataLoss(state: ClientState) {
+		if (!(this.rpc instanceof WasmClient)) {
+			return
+		}
+		try {
+			if (state.is_logged_in) {
+				localStorage.setItem(HAD_ACCOUNT_KEY, "true")
+			} else if (!this.#loggingOut && state.is_initialized) {
+				const hadAccount = localStorage.getItem(HAD_ACCOUNT_KEY) === "true"
+				localStorage.removeItem(HAD_ACCOUNT_KEY)
+				if (hadAccount) {
+					console.warn("Backend has no account but this browser had one before: local data was lost")
+					localStorage.setItem(DATA_LOST_KEY, "true")
+					this.store.clear()
+					this.store.deleteCache().catch(err => console.warn("Failed to delete state cache", err))
+				}
+			}
+		} catch (err) {
+			console.warn("Failed to track local data loss", err)
+		}
+	}
+
+	// The IndexedDB room list cache is used in low bandwidth SSE mode and in
+	// the wasm build, where it lets the backend send a catchup sync instead
+	// of a full one.
+	#shouldLoadCache(): boolean {
+		return (this.store.preferences.low_bandwidth && this.rpc instanceof SSEClient)
+			|| this.rpc instanceof WasmClient
 	}
 
 	async #reallyStart(signal: AbortSignal) {
-		if (!await this.rpc.doAuth(signal)) {
+		if (!await this.rpc.tryAuth(signal)) {
 			return
 		}
 		if (signal.aborted) {
 			return
 		}
 		console.log("Successfully authenticated, connecting to websocket")
+		if (this.#shouldLoadCache()) {
+			await this.store.loadCache(signal)
+		}
+		if (signal.aborted) {
+			return
+		}
 		this.rpc.start()
 		this.requestNotificationPermission()
 	}
@@ -109,16 +200,29 @@ export default class Client {
 					return
 				}
 				console.log("Successfully authenticated, connecting to websocket")
+				if (this.#shouldLoadCache()) {
+					await this.store.loadCache(signal)
+				}
+				if (signal.aborted) {
+					return
+				}
 				this.rpc.start()
 				return
 			case "share":
 				try {
-					window.mainScreenContext.setPendingShare(new File(
-						[Uint8Array.fromBase64(evtData.payload)],
-						evtData.name,
-						{ type: evtData.mime_type },
+					const rawFiles = evtData.files ?? ("payload" in evtData ? [evtData] : null)
+					const files = rawFiles?.map(file => new File(
+						[Uint8Array.fromBase64(file.payload)],
+						file.name,
+						{ type: file.mime_type },
 					))
-					console.info("Received share from Android:", evtData.name, evtData.mime_type)
+					console.info("Received share from Android for", evtData.room_id)
+					window.mainScreenContextWaiter.then(() => {
+						window.mainScreenContext.setPendingShare(
+							{ files, text: evtData.text },
+							evtData.room_id,
+						)
+					})
 				} catch (err) {
 					console.error("Failed to process shared file:", err)
 				}
@@ -148,11 +252,15 @@ export default class Client {
 			if (evt) {
 				window.alert(`Notification permission: ${permission}`)
 			}
+			if (permission === "granted" && this.rpc instanceof WasmClient) {
+				// Chrome grants persistent storage to origins with notification permission.
+				this.rpc.requestPersistentStorage().catch(err => console.warn("Persistent storage request failed", err))
+			}
 		})
 	}
 
 	registerWebPush = (refresh = false) => {
-		if (!this.store.localPreferenceCache.web_push) {
+		if (!this.store.preferences.web_push) {
 			navigator.serviceWorker.getRegistration("pushmuks").then(reg => {
 				if (reg?.active?.scriptURL.endsWith("/pushmuks-sw.js")) {
 					console.debug("Unregistering push service worker")
@@ -215,42 +323,21 @@ export default class Client {
 		})
 	}
 
-	registerNtfyPush = async () => {
-		const prefs = this.store.localPreferenceCache
-		const enabled = prefs.ntfy_push && prefs.ntfy_url
-		if (!enabled) {
-			if (localStorage.ntfy_device_id) {
-				try {
-					await this.rpc.registerPush({
-						type: "ntfy",
-						device_id: localStorage.ntfy_device_id,
-						data: {},
-						expiration: 1,
-					})
-					console.info("ntfy push unregistered")
-				} catch (err) {
-					console.error("Failed to unregister ntfy push", err)
-				}
-			}
-			return
-		}
-		if (!localStorage.ntfy_device_id) {
-			localStorage.ntfy_device_id = crypto.randomUUID()
-		}
-		try {
-			await this.rpc.registerPush({
-				type: "ntfy",
-				device_id: localStorage.ntfy_device_id,
-				data: {
-					url: prefs.ntfy_url,
-					token: prefs.ntfy_token || undefined,
-					base_url: window.location.origin,
+	async fetchCapabilities(): Promise<Capabilities> {
+		if (!this.#capabilitiesRequest) {
+			this.#capabilitiesRequest = this.rpc.getCapabilities().then(
+				resp => {
+					this.capabilities.emit(resp.capabilities)
+					return resp.capabilities
 				},
-			})
-			console.info("ntfy push registered")
-		} catch (err) {
-			console.error("Failed to register ntfy push", err)
+				err => {
+					console.error("Failed to fetch capabilities", err)
+					this.#capabilitiesRequest = null
+					throw err
+				},
+			)
 		}
+		return this.#capabilitiesRequest
 	}
 
 	registerURIHandler = () => {
@@ -284,7 +371,9 @@ export default class Client {
 			console.log("Garbage collection completed:", this.store.doGarbageCollection())
 		}, window.gcSettings.interval)
 		return () => {
+			console.log("Stopping client")
 			abort.abort()
+			this.store.closeCache()
 			this.rpc.stop()
 			clearInterval(this.#gcInterval)
 		}
@@ -297,7 +386,11 @@ export default class Client {
 	#handleEvent = (ev: RPCEvent) => {
 		if (ev.command === "client_state") {
 			this.state.emit(ev.data)
-			this.store.userID = ev.data.is_logged_in ? ev.data.user_id : ""
+			const userID = ev.data.is_logged_in ? ev.data.user_id : ""
+			if (userID !== this.store.userID) {
+				this.store.userID = userID
+				this.store.stateCache?.setUserID(userID)
+			}
 			if (ev.data.is_verified) {
 				this.registerWebPush(true)
 			}
@@ -305,6 +398,10 @@ export default class Client {
 			this.syncStatus.emit(ev.data)
 		} else if (ev.command === "init_complete") {
 			this.initComplete.emit(true)
+			this.store.stateCache?.tryFlush()
+			if (this.#shouldLoadCache()) {
+				this.#fetchMissingPreviews()
+			}
 		} else if (ev.command === "sync_complete") {
 			this.store.applySync(ev.data)
 		} else if (ev.command === "events_decrypted") {
@@ -316,6 +413,34 @@ export default class Client {
 		} else if (ev.command === "typing") {
 			this.store.applyTyping(ev.data)
 		}
+	}
+
+	// Rooms restored from the IndexedDB cache can have a preview event rowid without
+	// the event itself. Fetch those events from the backend so the room list preview
+	// doesn't stay empty until the next message in the room.
+	#fetchMissingPreviews() {
+		const rooms = this.store.findRoomsWithMissingPreview()
+		if (!rooms.length) {
+			return
+		}
+		console.log("Fetching missing room list previews for", rooms.length, "rooms")
+		Promise.all(rooms.map(room => {
+			const rowID = room.meta.current.preview_event_rowid
+			if (room.requestedEventRowIDs.has(rowID)) {
+				return null
+			}
+			room.requestedEventRowIDs.add(rowID)
+			return this.rpc.getEventByRowID(rowID).then(
+				evt => {
+					room.applyEvent(evt, false)
+					return room.roomID
+				},
+				err => {
+					console.warn(`Failed to fetch preview event ${rowID} for ${room.roomID}`, err)
+					return null
+				},
+			)
+		})).then(roomIDs => this.store.updateRoomListPreviews(roomIDs.filter(id => id !== null)))
 	}
 
 	requestMemberEvent(room: RoomStateStore | RoomID | undefined, userID: UserID) {
@@ -348,7 +473,7 @@ export default class Client {
 		if (typeof room === "string") {
 			room = this.store.rooms.get(room)
 		}
-		if (!room || (!unredact && room.eventsByID.has(eventID)) ||room.requestedEvents.has(eventID)) {
+		if (!room || (!unredact && room.eventsByID.has(eventID)) || room.requestedEvents.has(eventID)) {
 			return
 		}
 		room.requestedEvents.add(eventID)
@@ -369,14 +494,31 @@ export default class Client {
 		)
 	}
 
-	async getRelatedEvents(room: RoomStateStore | RoomID | undefined, eventID: EventID, relationType?: RelationType) {
+	requestEventByRowID(room: RoomStateStore, rowID: EventRowID) {
+		if (room.eventsByRowID.has(rowID) || room.requestedEventRowIDs.has(rowID)) {
+			return
+		}
+		room.requestedEventRowIDs.add(rowID)
+		this.rpc.getEventByRowID(rowID).then(
+			evt => {
+				room.applyEvent(evt, false)
+			},
+			err => {
+				console.error(`Failed to fetch event ${rowID}`, err)
+			},
+		)
+	}
+
+	async getRelatedEvents(
+		room: RoomStateStore | RoomID | undefined, eventID: EventID, relationType?: RelationType, eventType?: EventType,
+	) {
 		if (typeof room === "string") {
 			room = this.store.rooms.get(room)
 		}
 		if (!room) {
 			return []
 		}
-		const events = await this.rpc.getRelatedEvents(room.roomID, eventID, relationType)
+		const events = await this.rpc.getRelatedEvents(room.roomID, eventID, relationType, eventType)
 		return events.map(evt => room.getOrApplyEvent(evt))
 	}
 
@@ -396,7 +538,10 @@ export default class Client {
 	} = {}) {
 		const resp = await this.rpc.getMentions(maxTS ?? Date.now(), type, limit, roomID)
 		const output = []
-		for (const evt of resp) {
+		for (const evt of (resp.related_events ?? [])) {
+			this.store.rooms.get(evt.room_id)?.getOrApplyEvent(evt)
+		}
+		for (const evt of resp.events) {
 			const room = this.store.rooms.get(evt.room_id)
 			if (!room) {
 				continue
@@ -404,6 +549,28 @@ export default class Client {
 			output.push(room.getOrApplyEvent(evt))
 		}
 		return output
+	}
+
+	search(
+		local: boolean, params: LocalSearchParams | ServerSearchParams,
+	): CancellablePromise<[MemDBEvent[], string | undefined]> {
+		const promise = local ? this.rpc.searchLocal(params) : this.rpc.searchServer(params)
+		return new CancellablePromise((resolve, reject) => {
+			promise.then(resp => {
+				const output = []
+				for (const evt of (resp.related_events ?? [])) {
+					this.store.rooms.get(evt.room_id)?.getOrApplyEvent(evt)
+				}
+				for (const evt of resp.events ?? []) {
+					const room = this.store.rooms.get(evt.room_id)
+					if (!room) {
+						continue
+					}
+					output.push(room.getOrApplyEvent(evt))
+				}
+				resolve([output, resp.next_batch] as const)
+			}, reject)
+		}, promise.cancel)
 	}
 
 	async pinMessage(room: RoomStateStore, evtID: EventID, wantPinned: boolean) {
@@ -446,13 +613,14 @@ export default class Client {
 
 	async sendEvent(
 		roomID: RoomID, type: EventType, content: unknown, disableEncryption: boolean = false,
-	): Promise<void> {
+	): Promise<EventRowID> {
 		const room = this.store.rooms.get(roomID)
 		if (!room) {
 			throw new Error("Room not found")
 		}
 		const dbEvent = await this.rpc.sendEvent(roomID, type, content, disableEncryption)
 		this.handleOutgoingEvent(dbEvent, room)
+		return dbEvent.rowid
 	}
 
 	async sendMessage(params: SendMessageParams): Promise<void> {
@@ -464,16 +632,62 @@ export default class Client {
 		if (dbEvent) {
 			this.handleOutgoingEvent(dbEvent, room)
 		}
+		if (window.gomuksAndroid) {
+			const dmUserID = room.meta.current.dm_user_id
+			const dmUserProfile = dmUserID
+				? room.getStateEvent("m.room.member", dmUserID)
+				: undefined
+			const onlyRealURL = (url?: string) => url?.startsWith("_gomuks/media") ? url : undefined
+			let roomName = room.meta.current.name || "Unnamed room"
+			if (roomName.length > 50) {
+				roomName = roomName.slice(0, 50) + "…"
+			}
+			window.dispatchEvent(new CustomEvent("GomuksWebMessageToAndroid", {
+				detail: {
+					event: "message_sent",
+					room: {
+						id: room.roomID,
+						name: roomName,
+						avatar: onlyRealURL(getRoomAvatarURL(room.meta.current, undefined, true)),
+					},
+					dm_user: dmUserID ? {
+						id: dmUserID,
+						name: getDisplayname(dmUserID, dmUserProfile?.content),
+						avatar: onlyRealURL(getAvatarThumbnailURL(dmUserID, dmUserProfile?.content)),
+					} : undefined,
+					image_auth: this.store.imageAuthToken,
+				},
+			}))
+			console.log("Notified Android about message send")
+		}
+	}
+
+	async reorderSubscribedEmojiPack(pack: RoomStateGUID, newOrder: number) {
+		const emoteRooms = (
+			this.store.accountData.get("m.image_pack.rooms")
+			?? this.store.accountData.get("im.ponies.emote_rooms")
+			?? {}
+		) as ImagePackRooms
+		reorderSubscription(emoteRooms, pack, newOrder)
+		await Promise.all([
+			this.rpc.setAccountData("m.image_pack.rooms", emoteRooms),
+			this.rpc.setAccountData("im.ponies.emote_rooms", emoteRooms),
+		])
 	}
 
 	async subscribeToEmojiPack(pack: RoomStateGUID, subscribe: boolean = true) {
-		const emoteRooms = (this.store.accountData.get("im.ponies.emote_rooms") ?? {}) as ImagePackRooms
+		const emoteRooms = (
+			this.store.accountData.get("m.image_pack.rooms")
+			?? this.store.accountData.get("im.ponies.emote_rooms")
+			?? {}
+		) as ImagePackRooms
 		if (!emoteRooms.rooms) {
 			emoteRooms.rooms = {}
 		}
 		if (!emoteRooms.rooms[pack.room_id]) {
 			emoteRooms.rooms[pack.room_id] = {}
 		}
+		addSubscriptionOrders(emoteRooms)
 		if (emoteRooms.rooms[pack.room_id][pack.state_key]) {
 			if (subscribe) {
 				return
@@ -483,10 +697,15 @@ export default class Client {
 			if (!subscribe) {
 				return
 			}
-			emoteRooms.rooms[pack.room_id][pack.state_key] = {}
+			emoteRooms.rooms[pack.room_id][pack.state_key] = {
+				"fi.mau.msc4377.order": subscribedPackCount(emoteRooms) + 1,
+			}
 		}
 		console.log("Changing subscription state for emoji pack", pack, "to", subscribe)
-		await this.rpc.setAccountData("im.ponies.emote_rooms", emoteRooms)
+		await Promise.all([
+			this.rpc.setAccountData("m.image_pack.rooms", emoteRooms),
+			this.rpc.setAccountData("im.ponies.emote_rooms", emoteRooms),
+		])
 	}
 
 	async incrementFrequentlyUsedEmoji(targetEmoji: string) {
@@ -513,7 +732,11 @@ export default class Client {
 		await this.rpc.setAccountData("io.element.recent_emoji", content)
 	}
 
-	#handleEmoteRoomsChange() {
+	#handleEmoteRoomsChange(oldEvent: boolean = false) {
+		if (oldEvent && this.store.accountData.has("m.image_pack.rooms")) {
+			// Ignore changes to the old account data event if the new one is set
+			return
+		}
 		this.store.invalidateEmojiPackKeyCache()
 		const keys = this.store.getEmojiPackKeys()
 		console.log("Loading subscribed emoji pack states", keys)
@@ -523,10 +746,17 @@ export default class Client {
 		)
 	}
 
-	async loadSpecificRoomState(keys: RoomStateGUID[]): Promise<void> {
+	async loadSpecificRoomState(keys: RoomStateGUID[], emojiPacks?: boolean): Promise<void> {
 		const missingKeys = keys.filter(key => {
 			const room = this.store.rooms.get(key.room_id)
+			const keyIsEmojiPack = emojiPacks &&
+				(key.type === "m.room.image_pack" || key.type === "im.ponies.room_emotes")
+			const altKey: RoomStateGUID | null = keyIsEmojiPack ? {
+				...key,
+				type: key.type === "m.room.image_pack" ? "im.ponies.emote_rooms" : "m.room.image_pack",
+			} : null
 			return room && room.getStateEvent(key.type, key.state_key) === undefined
+				&& (!altKey || room.getStateEvent(altKey.type, altKey.state_key) === undefined)
 		})
 		if (missingKeys.length === 0) {
 			return
@@ -624,8 +854,26 @@ export default class Client {
 	}
 
 	async logout() {
-		await this.rpc.logout()
+		this.#loggingOut = true
+		// The wasm backend reloads the page once it has wiped its own data.
+		// Hold that reload until the room list cache is gone as well.
+		const releaseReload = this.rpc instanceof WasmClient ? this.rpc.holdReload() : undefined
+		try {
+			await this.rpc.logout()
+		} catch (err) {
+			releaseReload?.()
+			throw err
+		} finally {
+			this.#loggingOut = false
+		}
 		this.clearState()
 		localStorage.clear()
+		if (releaseReload) {
+			// The cached room list belongs to the account that just logged out.
+			// Deleting the IndexedDB database blocks while another tab has it
+			// open, so don't let that hold the reload forever.
+			const deleted = this.store.deleteCache().catch(err => console.warn("Failed to delete state cache", err))
+			releaseReload(Promise.race([deleted, new Promise(resolve => setTimeout(resolve, 3000))]))
+		}
 	}
 }

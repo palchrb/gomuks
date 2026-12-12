@@ -14,7 +14,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 export enum PreferenceContext {
-	Config = "config",
 	Account = "account",
 	Device = "device",
 	RoomAccount = "room_account",
@@ -23,8 +22,6 @@ export enum PreferenceContext {
 
 export function preferenceContextToInt(context: PreferenceContext): number {
 	switch (context) {
-	case PreferenceContext.Config:
-		return 0
 	case PreferenceContext.Account:
 		return 1
 	case PreferenceContext.Device:
@@ -41,13 +38,11 @@ export const anyContext = [
 	PreferenceContext.RoomAccount,
 	PreferenceContext.Device,
 	PreferenceContext.Account,
-	PreferenceContext.Config,
 ] as const
 
 export const anyGlobalContext = [
 	PreferenceContext.Device,
 	PreferenceContext.Account,
-	PreferenceContext.Config,
 ] as const
 
 export const deviceSpecific = [
@@ -57,7 +52,6 @@ export const deviceSpecific = [
 
 export const globalDeviceSpecific = [
 	PreferenceContext.Device,
-	PreferenceContext.Config,
 ] as const
 
 export const roomSpecific = [
@@ -85,6 +79,7 @@ interface PreferenceFields<T extends PreferenceValueType = PreferenceValueType> 
 	hidden?: boolean
 	minValue?: T extends number ? number : never
 	maxValue?: T extends number ? number : never
+	numberType?: T extends number ? "number" | "range" : never
 }
 
 export class Preference<T extends PreferenceValueType = PreferenceValueType> {
@@ -97,6 +92,7 @@ export class Preference<T extends PreferenceValueType = PreferenceValueType> {
 	public readonly hidden: boolean
 	public readonly minValue?: T extends number ? number : never
 	public readonly maxValue?: T extends number ? number : never
+	public readonly numberType?: T extends number ? "number" | "range" : never
 
 	constructor(fields: PreferenceFields<T>) {
 		this.displayName = fields.displayName
@@ -108,5 +104,6 @@ export class Preference<T extends PreferenceValueType = PreferenceValueType> {
 		this.hidden = fields.hidden ?? false
 		this.minValue = fields.minValue
 		this.maxValue = fields.maxValue
+		this.numberType = fields.numberType
 	}
 }

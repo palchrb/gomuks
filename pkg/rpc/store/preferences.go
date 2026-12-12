@@ -36,10 +36,12 @@ type Preferences struct {
 	ReuploadGIFs            bool   `json:"reupload_gifs,omitempty"`
 	MessageContextMenu      bool   `json:"message_context_menu,omitempty"`
 	CtrlEnterSend           bool   `json:"ctrl_enter_send,omitempty"`
-	CustomNotificationSound string `json:"custom_notification_sound,omitempty"`
+	NotificationSound       string `json:"notification_sound,omitempty"`
 	RoomWindowTitle         string `json:"room_window_title,omitempty"`
 	WindowTitle             string `json:"window_title,omitempty"`
 	Favicon                 string `json:"favicon,omitempty"`
+	ThemeColorLight         string `json:"theme_color_light,omitempty"`
+	ThemeColorDark          string `json:"theme_color_dark,omitempty"`
 	LowBandwidth            bool   `json:"low_bandwidth,omitempty"`
 	WebPush                 bool   `json:"web_push,omitempty"`
 }
@@ -62,5 +64,5 @@ var DefaultPreferences = Preferences{
 }
 
 func init() {
-	event.TypeMap[AccountDataGomuksPreferences] = reflect.TypeOf(Preferences{})
+	event.TypeMap[AccountDataGomuksPreferences] = reflect.TypeFor[Preferences]()
 }

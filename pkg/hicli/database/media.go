@@ -10,8 +10,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	"go.mau.fi/util/dbutil"
@@ -117,33 +119,45 @@ func (me *MediaError) backoff() time.Duration {
 	return min(time.Duration(2<<me.Attempts)*time.Second, MaxMediaBackoff)
 }
 
+// NextRetry is when the backoff expires and a download may be attempted
+// again. The server build sends it to clients as a Cache-Control max-age;
+// the wasm build carries it to its media cache the same way.
+func (me *MediaError) NextRetry() time.Time {
+	if me == nil {
+		return time.Time{}
+	}
+	return me.ReceivedAt.Add(me.backoff())
+}
+
 func (me *MediaError) UseCache() bool {
 	return me != nil && time.Since(me.ReceivedAt.Time) < me.backoff()
 }
 
+func (me *MediaError) AsRespError() mautrix.RespError {
+	return me.Matrix.
+		WithExtraField("fi.mau.hicli.error_ts", me.ReceivedAt.UnixMilli()).
+		WithExtraField("fi.mau.hicli.next_retry_ts", me.ReceivedAt.Add(me.backoff()).UnixMilli()).
+		WithExtraHeader("Mau-Errored-At", me.ReceivedAt.Format(http.TimeFormat)).
+		WithExtraHeader("Cache-Control", fmt.Sprintf("max-age=%d", max(int(time.Until(me.ReceivedAt.Add(me.backoff())).Seconds()), 0))).
+		WithStatus(me.StatusCode)
+}
+
 func (me *MediaError) Write(w http.ResponseWriter) {
-	if me.Matrix.ExtraData == nil {
-		me.Matrix.ExtraData = make(map[string]any)
-	}
-	me.Matrix.ExtraData["fi.mau.hicli.error_ts"] = me.ReceivedAt.UnixMilli()
-	me.Matrix.ExtraData["fi.mau.hicli.next_retry_ts"] = me.ReceivedAt.Add(me.backoff()).UnixMilli()
-	w.Header().Set("Mau-Errored-At", me.ReceivedAt.Format(http.TimeFormat))
-	w.Header().Set("Cache-Control", fmt.Sprintf("max-age=%d", max(int(time.Until(me.ReceivedAt.Add(me.backoff())).Seconds()), 0)))
-	me.Matrix.WithStatus(me.StatusCode).Write(w)
+	me.AsRespError().Write(w)
 }
 
 type Media struct {
-	MXC      id.ContentURI
-	EncFile  *attachment.EncryptedFile
-	FileName string
-	MimeType string
-	Size     int64
-	Hash     *[32]byte
-	Error    *MediaError
+	MXC      id.ContentURI             `json:"-"`
+	EncFile  *attachment.EncryptedFile `json:"-"`
+	FileName string                    `json:"file_name"`
+	MimeType string                    `json:"mime_type"`
+	Size     int64                     `json:"size"`
+	Hash     *[32]byte                 `json:"-"`
+	Error    *MediaError               `json:"-"`
 
-	ThumbnailError string
-	ThumbnailSize  int64
-	ThumbnailHash  *[32]byte
+	ThumbnailError string    `json:"thumbnail_error,omitempty"`
+	ThumbnailSize  int64     `json:"thumbnail_size,omitempty"`
+	ThumbnailHash  *[32]byte `json:"-"`
 }
 
 func (m *Media) ETag(thumbnail bool) string {
@@ -181,6 +195,29 @@ func (m *Media) sqlVariables() []any {
 		dbutil.NumPtr(m.ThumbnailSize), thumbnailHash, dbutil.StrPtr(m.ThumbnailError),
 	}
 }
+
+func (m *Media) ToHeaders(h http.Header, thumbnail bool) {
+	if thumbnail {
+		h.Set("Content-Type", "image/webp")
+		h.Set("Content-Length", strconv.FormatInt(m.ThumbnailSize, 10))
+		h.Set("Content-Disposition", "inline; filename=thumbnail.webp")
+	} else {
+		h.Set("Content-Type", m.MimeType)
+		if m.Size >= 0 {
+			h.Set("Content-Length", strconv.FormatInt(m.Size, 10))
+		}
+		h.Set("Content-Disposition", mime.FormatMediaType(m.ContentDisposition(), map[string]string{"filename": m.FileName}))
+	}
+	h.Set("Content-Security-Policy", MediaContentSecurityPolicy)
+	h.Set("Cache-Control", "max-age=2592000, immutable")
+	h.Set("ETag", m.ETag(thumbnail))
+}
+
+// MediaContentSecurityPolicy keeps downloaded media from doing anything on
+// the origin it is served from, which matters most for HTML and SVG
+// attachments. Exported so frontends that don't serve media over HTTP can
+// apply the same policy.
+const MediaContentSecurityPolicy = "sandbox; default-src 'none'; script-src 'none'; media-src 'self';"
 
 var safeMimes = []string{
 	"text/css", "text/plain", "text/csv",
