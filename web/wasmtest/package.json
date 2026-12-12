@@ -1,0 +1,13 @@
+{
+	"name": "gomuks-wasmtest",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"smoke": "node smoke.mjs",
+		"crash": "node crash/run.mjs",
+		"startup": "node startup.mjs"
+	},
+	"devDependencies": {
+		"playwright": "^1.55.0"
+	}
+}
