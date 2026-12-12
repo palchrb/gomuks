@@ -74,6 +74,14 @@ func (d *Driver) Open(connectionString string) (conn driver.Conn, retErr error) 
 	default:
 		return nil, fmt.Errorf("invalid transaction lock mode %q", txLock)
 	}
+	lockingMode, err := parseLockingMode(query.Get("_locking_mode"))
+	if err != nil {
+		return nil, err
+	}
+	journalMode, err := parseJournalMode(query.Get("_journal_mode"))
+	if err != nil {
+		return nil, err
+	}
 	var constructorFlags string
 	if readOnly {
 		constructorFlags = "r"
@@ -100,11 +108,13 @@ func (d *Driver) Open(connectionString string) (conn driver.Conn, retErr error) 
 		return nil, fmt.Errorf("invalid connection mode %q", connectionMode)
 	}
 	conn, retErr = (&Conn{
-		d:       d,
-		ptr:     db,
-		cptr:    db.Get("pointer"),
-		txlock:  txLock,
-		sahpool: sahPool,
+		d:           d,
+		ptr:         db,
+		cptr:        db.Get("pointer"),
+		txlock:      txLock,
+		sahpool:     sahPool,
+		lockingMode: lockingMode,
+		journalMode: journalMode,
 	}).connectHook(noContextFunc)
 	return
 }
