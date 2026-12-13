@@ -21,6 +21,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -132,10 +133,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil && name == "index.html" && s.index != nil {
 		_ = file.Close()
-		index, modTime := s.indexWithDefaults(info.ModTime())
+		index := s.indexWithDefaults()
+		sum := sha256.Sum256(index)
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		http.ServeContent(w, r, name, modTime, bytes.NewReader(index))
+		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sum[:16]))
+		// No modification time: files embedded in the binary all have the
+		// zero time, so the only date available was config.json's, which
+		// stays the same across deployments. Revalidating with that got 304
+		// Not Modified for a new build, and the browser kept running the old
+		// one from its HTTP cache. The ETag changes with the content.
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(index))
 		return
 	}
 	if err != nil {
@@ -231,22 +239,16 @@ func serveFile(w http.ResponseWriter, r *http.Request, name string, modTime time
 }
 
 // indexWithDefaults fills in the "preferences" section of config.json as the
-// frontend's preference defaults. The modification time is the later of
-// index.html's and config.json's, so a changed config is not answered with
-// 304 Not Modified.
-func (s *server) indexWithDefaults(indexModTime time.Time) ([]byte, time.Time) {
+// frontend's preference defaults.
+func (s *server) indexWithDefaults() []byte {
 	defaults := []byte("null")
-	modTime := indexModTime
 	if s.configPath != "" {
 		if info, err := os.Stat(s.configPath); err == nil && !info.IsDir() {
 			defaults = readPreferenceDefaults(s.configPath)
-			if info.ModTime().After(modTime) {
-				modTime = info.ModTime()
-			}
 		}
 	}
 	script := fmt.Sprintf(defaultConfigScript, defaults)
-	return bytes.Replace(s.index, []byte(defaultConfigMarker), []byte(script), 1), modTime
+	return bytes.Replace(s.index, []byte(defaultConfigMarker), []byte(script), 1)
 }
 
 // readPreferenceDefaults returns the "preferences" object of config.json,

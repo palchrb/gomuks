@@ -154,3 +154,56 @@ func TestPreferenceDefaultsInIndex(t *testing.T) {
 		t.Errorf("the version meta tag is missing:\n%s", body)
 	}
 }
+
+// A new build of the embedded frontend has to reach a browser that still has
+// the previous index.html in its HTTP cache. The embedded files carry no
+// modification time, so revalidation must go by content: an old date (which
+// is all an earlier version of this server sent) never gets 304, and the
+// ETag changes when the build or config.json does.
+func TestIndexRevalidation(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"preferences":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	get := func(srv *server, header string, value string) *http.Response {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if header != "" {
+			req.Header.Set(header, value)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Result()
+	}
+	build := func(marker string) *server {
+		files := fstest.MapFS{"index.html": {Data: []byte("<head>\n\t<!-- etag placeholder -->\n</head>" + marker)}}
+		srv := &server{files: files, configPath: configPath}
+		srv.loadIndex()
+		return srv
+	}
+	oldBuild, newBuild := build("old"), build("new")
+
+	resp := get(newBuild, "If-Modified-Since", "Fri, 18 Sep 2026 09:48:19 GMT")
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("If-Modified-Since from an earlier server got %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("Last-Modified") != "" {
+		t.Errorf("index.html has Last-Modified %q, want none", resp.Header.Get("Last-Modified"))
+	}
+	oldTag := get(oldBuild, "", "").Header.Get("ETag")
+	newTag := resp.Header.Get("ETag")
+	if newTag == "" || oldTag == newTag {
+		t.Fatalf("ETag should differ between builds: old %q, new %q", oldTag, newTag)
+	}
+	if code := get(newBuild, "If-None-Match", oldTag).StatusCode; code != http.StatusOK {
+		t.Errorf("the previous build's ETag got %d, want 200", code)
+	}
+	if code := get(newBuild, "If-None-Match", newTag).StatusCode; code != http.StatusNotModified {
+		t.Errorf("the current ETag got %d, want 304", code)
+	}
+	if err := os.WriteFile(configPath, []byte(`{"preferences":{"x":1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := get(newBuild, "If-None-Match", newTag).StatusCode; code != http.StatusOK {
+		t.Errorf("after editing config.json the old ETag got %d, want 200", code)
+	}
+}
