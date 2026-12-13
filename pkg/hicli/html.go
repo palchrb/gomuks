@@ -166,7 +166,7 @@ func attributeIsAllowed(tag atom.Atom, attr html.Attribute) bool {
 }
 
 // Funny user IDs will just need to be linkified by the sender, no auto-linkification for them.
-var plainUserOrAliasMentionRegex = regexp.MustCompile(`[@#][a-zA-Z0-9._=/+-]{0,254}:[a-zA-Z0-9.-]+(?:\d{1,5})?`)
+var plainUserOrAliasMentionRegex = regexp.MustCompile(`[@#][a-zA-Z0-9._=/+-]*:[a-zA-Z0-9.-]+(?:\d{1,5})?`)
 
 func getNextItem(items [][]int, minIndex int) (index, start, end int, ok bool) {
 	for i, item := range items {

@@ -1,0 +1,25 @@
+--- a/extension/linkify.go	2026-12-12 22:03:50.056476412 +0000
++++ b/extension/linkify.go	2026-12-12 23:47:04.718241725 +0000
+@@ -11,9 +11,9 @@
+ 	"github.com/yuin/goldmark/util"
+ )
+ 
+-var wwwURLRegxp = regexp.MustCompile(`^www\.[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-z]+(?:[/#?][-a-zA-Z0-9@:%_\+.~#!?&/=\(\);,'">\^{}\[\]` + "`" + `]*)?`) //nolint:lll
++var wwwURLRegxp = regexp.MustCompile(`^www\.[-a-zA-Z0-9@:%._\+~#=]+\.[a-z]+(?:[/#?][-a-zA-Z0-9@:%_\+.~#!?&/=\(\);,'">\^{}\[\]` + "`" + `]*)?`) //nolint:lll
+ 
+-var urlRegexp = regexp.MustCompile(`^(?:http|https|ftp)://[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-z]+(?::\d+)?(?:[/#?][-a-zA-Z0-9@:%_+.~#$!?&/=\(\);,'">\^{}\[\]` + "`" + `]*)?`) //nolint:lll
++var urlRegexp = regexp.MustCompile(`^(?:http|https|ftp)://[-a-zA-Z0-9@:%._\+~#=]+\.[a-z]+(?::\d+)?(?:[/#?][-a-zA-Z0-9@:%_+.~#$!?&/=\(\);,'">\^{}\[\]` + "`" + `]*)?`) //nolint:lll
+ 
+ // An LinkifyConfig struct is a data structure that holds configuration of the
+ // Linkify extension.
+--- a/util/util.go	2026-12-12 22:03:50.060791789 +0000
++++ b/util/util.go	2026-12-12 23:52:16.148493864 +0000
+@@ -758,7 +758,7 @@
+ 	return i
+ }
+ 
+-var emailDomainRegexp = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*`) //nolint:lll
++var emailDomainRegexp = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*`) //nolint:lll
+ 
+ // FindEmailIndex returns a stop index value if the given bytes seem an email address.
+ func FindEmailIndex(b []byte) int {
