@@ -32,6 +32,8 @@ interface MediaResponse {
 declare global {
 	interface Window {
 		wasmuksPickleKey: Uint8Array
+		// Called by the Go backend once meowDownloadMedia can be used.
+		wasmuksMediaReady?: () => void
 		meowDownloadMedia: (
 			path: string,
 			query: string,
@@ -58,13 +60,16 @@ export function mediaCacheKey(url: URL): string {
 	return key.href
 }
 
+// The service worker asks for media over a BroadcastChannel, which doesn't
+// keep messages for a listener that isn't there yet. Requests are taken once
+// the Go backend can download (it calls wasmuksMediaReady), and held until
+// then. "ready" tells the service worker to send again what it is still
+// waiting for: after a reload, those went to the previous worker, which took
+// its downloads with it.
 async function setupMediaChannel() {
 	const bc = new BroadcastChannel("wasmuks-media-download")
-	bc.addEventListener("message", async evt => {
-		if (evt.data.type !== "request") {
-			return
-		}
-		const parsedURL = new URL(evt.data.url)
+	const download = async (url: string) => {
+		const parsedURL = new URL(url)
 		const cacheKey = mediaCacheKey(parsedURL)
 		// Opened per request: logout deletes the cache (see clearAndReload
 		// in sqlite_bridge.ts), and a handle from before that would keep writing into
@@ -95,7 +100,7 @@ async function setupMediaChannel() {
 				headers[RETRY_AFTER_HEADER] = String(result.retryAfter)
 			}
 			await cache.put(cacheKey, new Response(result.buffer, { status: 200, headers }))
-			bc.postMessage({ type: "response", url: evt.data.url })
+			bc.postMessage({ type: "response", url })
 		} catch (err) {
 			// Deliberately not cached. A failure used to be stored as a 500,
 			// which the service worker then served forever: one slow or
@@ -104,7 +109,35 @@ async function setupMediaChannel() {
 			// finds nothing, and retries the next time the image is needed.
 			console.error("Error handling media download request:", err)
 			await cache.delete(cacheKey)
-			bc.postMessage({ type: "response", url: evt.data.url, failed: true })
+			bc.postMessage({ type: "response", url, failed: true })
+		}
+	}
+	let ready = false
+	const early = new Set<string>()
+	// The same URL can come in twice: held here and sent again on "ready".
+	const inFlight = new Set<string>()
+	const handle = (url: string) => {
+		if (inFlight.has(url)) {
+			return
+		}
+		inFlight.add(url)
+		download(url).finally(() => inFlight.delete(url))
+	}
+	self.wasmuksMediaReady = () => {
+		ready = true
+		for (const url of early) {
+			handle(url)
+		}
+		early.clear()
+		bc.postMessage({ type: "ready" })
+	}
+	bc.addEventListener("message", evt => {
+		if (evt.data.type !== "request") {
+			return
+		} else if (ready) {
+			handle(evt.data.url)
+		} else {
+			early.add(evt.data.url)
 		}
 	})
 }

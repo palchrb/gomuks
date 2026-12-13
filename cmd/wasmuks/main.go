@@ -393,7 +393,6 @@ func main() {
 	})
 	gomuks.DisablePush = true
 	js.Global().Call("addEventListener", "message", js.FuncOf(jsMessageListener))
-	js.Global().Set("meowDownloadMedia", js.FuncOf(jsDownloadCallback))
 	postMessage("wasm-connection", 0, json.RawMessage(`{"connected":true,"reconnecting":false,"error":null}`))
 
 	gmx.SetupLog()
@@ -424,6 +423,14 @@ func main() {
 	// the first sync, the catch-up, is the one worth measuring.
 	trackSyncRequests()
 	gmx.StartClient()
+	// Only now: a download needs the client and its database, and one asked
+	// for earlier would panic into the fallback avatar. The worker holds
+	// media requests until this is set, then tells the service worker it is
+	// ready (see setupMediaChannel in wasmuks.ts).
+	js.Global().Set("meowDownloadMedia", js.FuncOf(jsDownloadCallback))
+	if ready := js.Global().Get("wasmuksMediaReady"); ready.Type() == js.TypeFunction {
+		ready.Invoke()
+	}
 	if stats := gmx.Client.DB.RawDB.Stats(); stats.InUse > 0 {
 		gmx.Log.Error().Int("in_use", stats.InUse).Msg("Database connections still in use after startup, expect hangs")
 	}

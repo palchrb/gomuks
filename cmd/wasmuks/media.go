@@ -23,6 +23,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -30,12 +31,14 @@ import (
 	"net/http"
 	"net/url"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall/js"
 	"time"
 
 	"github.com/buckket/go-blurhash"
+	"github.com/gabriel-vasile/mimetype"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
@@ -237,10 +240,13 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 	// again. The Cache API has no expiry of its own, so the time is carried in
 	// a header and checked by the service worker.
 	var retryAfter float64
+	// Set when the download failed without an answer from the homeserver:
+	// no fallback avatar then, see below.
+	var transient bool
 	if fallback != "" {
 		fallbackParts := strings.Split(fallback, ":")
 		defer func() {
-			if !resolved {
+			if !resolved && !transient {
 				log.Debug().Msg("Returning fallback avatar")
 				data := gomuks.MakeFallbackAvatar(fallbackParts[0], fallbackParts[1])
 				buf := js.Global().Get("Uint8Array").New(len(data))
@@ -285,6 +291,18 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 	resp, err := gmx.Client.Client.Download(mautrix.WithMaxRetries(ctx, 0), mxc)
 	if err != nil {
 		log.Err(err).Msg("Failed to download media")
+		var httpErr mautrix.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Response == nil {
+			// No answer at all: offline, or the request was cut off, which is
+			// also what happens to a download in progress when the page is
+			// reloaded. The server build doesn't record a download its client
+			// went away from either. Remembering it here put the fallback
+			// avatar in the cache with a backoff, and the reloaded page then
+			// showed the letter instead of asking again. The service worker
+			// shows the letter for now, without caching it.
+			transient = true
+			return
+		}
 		retryAfter = cappedRetryAfter(rememberMediaError(ctx, mxc, cacheEntry))
 		return
 	}
@@ -293,8 +311,9 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 	}()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
+		// Cut off partway: the same as no answer above.
 		log.Err(err).Msg("Failed to read media data")
-		retryAfter = cappedRetryAfter(rememberMediaError(ctx, mxc, cacheEntry))
+		transient = true
 		return
 	}
 	if cacheEntry != nil && cacheEntry.EncFile != nil {
@@ -321,6 +340,12 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 	if cacheEntry.MimeType == "" {
 		cacheEntry.MimeType = resp.Header.Get("Content-Type")
 	}
+	// Same as the server build (DownloadMedia in pkg/gomuks): some storage
+	// doesn't keep the type of an upload, so work out what an avatar is.
+	if (cacheEntry.MimeType == "application/octet-stream" || cacheEntry.MimeType == "binary/octet-stream") && fallback != "" {
+		cacheEntry.MimeType = mimetype.Detect(data).String()
+		log.Debug().Str("new_mime_type", cacheEntry.MimeType).Msg("Overriding mime type of avatar media")
+	}
 	cacheEntry.Size = int64(len(data))
 	cacheEntry.Hash = ptr.Ptr(sha256.Sum256(data))
 	cacheEntry.Error = nil
@@ -336,15 +361,30 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 		cacheEntry.ContentDisposition(),
 		map[string]string{"filename": cacheEntry.FileName},
 	)
-	if useThumbnail && strings.HasPrefix(contentType, "image/") {
+	if useThumbnail {
 		thumbnail, thumbnailType, err := gomuks.MakeAvatarThumbnail(data, cmp.Or(gmx.Config.Media.ThumbnailSize, 120))
 		if err != nil {
-			log.Warn().Err(err).Msg("Failed to generate avatar thumbnail, serving full image")
+			log.Warn().Err(err).Str("content_type", contentType).Msg("Failed to generate avatar thumbnail")
+			if fallback != "" && !isBrowserImage(data) {
+				// Not an image a browser shows either: the fallback avatar,
+				// as the server build gives it. Serving the file put a broken
+				// image in the <img>, which the service worker then kept.
+				return
+			}
+			// An image Go can't decode without cgo, such as an animated WebP,
+			// which the server build decodes with libwebp. The browser can
+			// show the file itself. No disposition: the service worker takes
+			// a thumbnail entry with one for an old broken one.
+			contentDisposition = ""
 		} else {
 			data = thumbnail
 			contentType = thumbnailType
 			contentDisposition = ""
 		}
+	} else if fallback != "" && !isAllowedAvatarMime(contentType) {
+		// Same check as the server build makes for an avatar.
+		log.Warn().Str("content_type", contentType).Msg("Unsupported avatar media type")
+		return
 	}
 	buf := js.Global().Get("Uint8Array").New(len(data))
 	js.CopyBytesToJS(buf, data)
@@ -445,4 +485,18 @@ func uploadMediaFromReader(
 		return nil, fmt.Errorf("failed to read media: %w", err)
 	}
 	return uploadMedia(ctx, params, uploadExtras{}, payload, nil)
+}
+
+// allowedAvatarMimes is the list the server build accepts for an avatar
+// (isAllowedAvatarMime in pkg/gomuks/mediadownload.go).
+var allowedAvatarMimes = []string{"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+func isAllowedAvatarMime(mime string) bool {
+	return slices.Contains(allowedAvatarMimes, mime)
+}
+
+// isBrowserImage reports whether the data is, by its content, one of the
+// avatar image types, all of which browsers display.
+func isBrowserImage(data []byte) bool {
+	return slices.ContainsFunc(allowedAvatarMimes, mimetype.Detect(data).Is)
 }
