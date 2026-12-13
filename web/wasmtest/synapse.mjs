@@ -107,10 +107,13 @@ function makePNG() {
 		chunk("IHDR", ihdr), chunk("IDAT", pixels), chunk("IEND", Buffer.alloc(0)),
 	])
 }
-async function setRoomAvatar(token, room, body = makePNG()) {
-	const resp = await fetch(`${HS}/_matrix/media/v3/upload?filename=avatar.png`, {
+// Two 64x64 frames, red then blue. Go's image/webp can read its size but not
+// the frames.
+const ANIMATED_WEBP = Buffer.from("UklGRv4AAABXRUJQVlA4WAoAAAACAAAAPwAAPwAAQU5JTQYAAAAAAAAAAABBTk1GagAAAAAAAAAAAD8AAD8AACwBAAJWUDggUgAAALAEAJ0BKkAAQAA+bTaZSSQjIqEiCACADYlpBigH7/idAAhXstlWJj2n15tXQAAA/u8pR/+tTIx9ZD//9g7/9B3/6Dv9qv443wl99Qec/bQgAABBTk1GYAAAAAAAAAAAAD8AAD8AACwBAABWUDggSAAAAJQDAJ0BKkAAQAA+bTKSSQIgAADYlpBigAAnQlfU6eq/N69+btAA/vRRH//7B3//oO//9B3+1X/1VT1+N3AB7OY1L5sSUkIQAA==", "base64")
+async function setRoomAvatar(token, room, body = makePNG(), contentType = "image/png") {
+	const resp = await fetch(`${HS}/_matrix/media/v3/upload?filename=avatar`, {
 		method: "POST",
-		headers: { "Content-Type": "image/png", Authorization: `Bearer ${token}` },
+		headers: { "Content-Type": contentType, Authorization: `Bearer ${token}` },
 		body,
 	})
 	const { content_uri: mxc } = await resp.json()
@@ -144,6 +147,9 @@ const mkRoom = name => api(bob, "POST", "/createRoom", { name: `${name} ${runID}
 	.then(r => r.room_id)
 const small = await mkRoom("Small")
 const big = await mkRoom("Big")
+const untyped = await mkRoom("Untyped avatar")
+const animated = await mkRoom("Animated avatar")
+const allRooms = [small, big, untyped, animated]
 for (let i = 1; i <= 3; i++) {
 	await send(bob, small, `before login ${i}`)
 }
@@ -209,12 +215,12 @@ async function loginAndVerify() {
 await page.goto(baseURL)
 await loginAndVerify()
 // Invites show up first; accept them through the RPC like the UI does.
-await waitFor(() => page.evaluate(ids => ids.every(id => window.client?.store.inviteRooms.has(id)), [small, big]),
+await waitFor(() => page.evaluate(ids => ids.every(id => window.client?.store.inviteRooms.has(id)), allRooms),
 	60000, "invites")
-await page.evaluate(ids => Promise.all(ids.map(id => window.client.rpc.joinRoom(id))), [small, big])
+await page.evaluate(ids => Promise.all(ids.map(id => window.client.rpc.joinRoom(id))), allRooms)
 await waitFor(() => page.evaluate(ids => ids.every(id => window.client.store.rooms.has(id) &&
-	!window.client.store.inviteRooms.has(id)), [small, big]), 30000, "joined rooms")
-check(true, "logged in and joined both rooms")
+	!window.client.store.inviteRooms.has(id)), allRooms), 30000, "joined rooms")
+check(true, "logged in and joined the rooms")
 
 // Live sync.
 await send(bob, small, "live message")
@@ -255,6 +261,18 @@ const brokenMS = await waitFor(() => roomAvatar(page, brokenID), 30000, "undecod
 const brokenType = await roomAvatar(page, brokenID).catch(() => null)
 check(brokenMS !== null && brokenType?.includes("svg"),
 	`undecodable room avatar shows the fallback avatar (${brokenType ?? "broken image"})`)
+// The server build works out the type of an avatar stored without one, and
+// decodes animated WebP with libwebp; both have to show the real image here.
+const avatarCases = [
+	["PNG stored as application/octet-stream", untyped, makePNG(), "application/octet-stream"],
+	["animated WebP", animated, ANIMATED_WEBP, "image/webp"],
+]
+for (const [what, room, body, type] of avatarCases) {
+	const mediaID = (await setRoomAvatar(bob, room, body, type)).split("/").pop()
+	await waitFor(() => roomAvatar(page, mediaID), 30000, what).catch(() => null)
+	const got = await roomAvatar(page, mediaID).catch(() => null)
+	check(got && !got.includes("svg"), `${what} as a room avatar shows the image (${got ?? "broken image"})`)
+}
 // Give the room list time to reach IndexedDB, then forget the media. For the
 // undecodable avatar, leave what an older version stored for it: the file
 // itself, with a Content-Disposition, which must be replaced.
