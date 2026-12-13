@@ -23,6 +23,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -239,10 +240,13 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 	// again. The Cache API has no expiry of its own, so the time is carried in
 	// a header and checked by the service worker.
 	var retryAfter float64
+	// Set when the download failed without an answer from the homeserver:
+	// no fallback avatar then, see below.
+	var transient bool
 	if fallback != "" {
 		fallbackParts := strings.Split(fallback, ":")
 		defer func() {
-			if !resolved {
+			if !resolved && !transient {
 				log.Debug().Msg("Returning fallback avatar")
 				data := gomuks.MakeFallbackAvatar(fallbackParts[0], fallbackParts[1])
 				buf := js.Global().Get("Uint8Array").New(len(data))
@@ -287,6 +291,18 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 	resp, err := gmx.Client.Client.Download(mautrix.WithMaxRetries(ctx, 0), mxc)
 	if err != nil {
 		log.Err(err).Msg("Failed to download media")
+		var httpErr mautrix.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Response == nil {
+			// No answer at all: offline, or the request was cut off, which is
+			// also what happens to a download in progress when the page is
+			// reloaded. The server build doesn't record a download its client
+			// went away from either. Remembering it here put the fallback
+			// avatar in the cache with a backoff, and the reloaded page then
+			// showed the letter instead of asking again. The service worker
+			// shows the letter for now, without caching it.
+			transient = true
+			return
+		}
 		retryAfter = cappedRetryAfter(rememberMediaError(ctx, mxc, cacheEntry))
 		return
 	}
@@ -295,8 +311,9 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 	}()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
+		// Cut off partway: the same as no answer above.
 		log.Err(err).Msg("Failed to read media data")
-		retryAfter = cappedRetryAfter(rememberMediaError(ctx, mxc, cacheEntry))
+		transient = true
 		return
 	}
 	if cacheEntry != nil && cacheEntry.EncFile != nil {

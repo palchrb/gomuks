@@ -46,9 +46,11 @@ self.addEventListener("fetch", (evt) => {
 		return
 	}
 	if (url.pathname.includes("_gomuks/media/")) {
-		evt.respondWith(serveFromCache(evt.request).catch(err => {
+		evt.respondWith(serveFromCache(evt.request).then(resp => {
+			return resp.ok ? resp : (fallbackAvatarResponse(url) ?? resp)
+		}, err => {
 			console.error("Error serving media from cache", url, err)
-			return new Response("Error serving media", {status: 500})
+			return fallbackAvatarResponse(url) ?? new Response("Error serving media", {status: 500})
 		}))
 		return
 	}
@@ -243,6 +245,15 @@ bc.addEventListener("message", evt => {
 			waiter.resolve()
 			mediaPromises.delete(evt.data.url)
 		}
+	} else if (evt.data.type === "ready") {
+		// A wasm worker started, normally because the page was reloaded. Any
+		// request still waiting here went to the previous worker, which is
+		// gone along with its downloads, and a request for the same URL from
+		// the new page waits on the same entry; without this, both ran into
+		// the timeout. Send them again.
+		for (const url of mediaPromises.keys()) {
+			bc.postMessage({type: "request", url})
+		}
 	}
 })
 
@@ -277,6 +288,30 @@ async function requestAndWaitForMedia(url) {
 		throw new Error("PostMessage failed")
 	}
 	return promise
+}
+
+// The letter avatar for an avatar request the wasm worker didn't answer in
+// time or couldn't answer, built from the request's fallback parameter. The
+// server build answers a failed avatar download with the same image; without
+// it the page shows a broken image. Not cached, so the next time the avatar
+// is shown it is asked for again. Null for requests that aren't avatars.
+// Must match fallbackAvatarTemplate in pkg/gomuks/mediadownload.go.
+function fallbackAvatarResponse(url) {
+	const fallback = url.searchParams.get("fallback")
+	const sep = fallback?.indexOf(":") ?? -1
+	if (sep < 0) {
+		return null
+	}
+	const color = fallback.slice(0, sep)
+	const character = fallback.slice(sep + 1)
+		.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000">
+  <rect x="0" y="0" width="1000" height="1000" fill="${/^#[0-9a-fA-F]{3,8}$/.test(color) ? color : "#808080"}"/>
+  <text x="500" y="750" text-anchor="middle" fill="#fff" font-weight="bold" font-size="666"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+  >${character}</text>
+</svg>`
+	return new Response(svg, {headers: {"Content-Type": "image/svg+xml", "Cache-Control": "no-store"}})
 }
 
 // Must match mediaCacheKey in src/api/wasm/wasmuks.ts.

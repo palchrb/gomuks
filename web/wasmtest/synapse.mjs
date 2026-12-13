@@ -40,6 +40,31 @@ const server = http.createServer((req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
 const baseURL = `http://127.0.0.1:${server.address().port}`
 
+// The app talks to the homeserver through this proxy, which can hold back
+// downloads of chosen media, like a homeserver fetching it from a slow
+// remote server.
+const slowMedia = new Set()
+const slowRequests = []
+const SLOW_MS = 8000
+const proxy = http.createServer(async (req, res) => {
+	const slow = [...slowMedia].find(mediaID => req.url.includes(mediaID))
+	if (slow && req.method === "GET") {
+		slowRequests.push(slow)
+		await sleep(SLOW_MS)
+	}
+	const upstream = http.request(new URL(req.url, HS), { method: req.method, headers: req.headers }, upRes => {
+		res.writeHead(upRes.statusCode, upRes.headers)
+		upRes.pipe(res)
+	})
+	upstream.on("error", () => {
+		res.writeHead(502)
+		res.end()
+	})
+	req.pipe(upstream)
+})
+await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve))
+const proxyURL = `http://127.0.0.1:${proxy.address().port}`
+
 const failures = []
 const check = (cond, msg) => {
 	console.log(`${cond ? "ok  " : "FAIL"} ${msg}`)
@@ -110,7 +135,7 @@ function makePNG() {
 // Two 64x64 frames, red then blue. Go's image/webp can read its size but not
 // the frames.
 const ANIMATED_WEBP = Buffer.from("UklGRv4AAABXRUJQVlA4WAoAAAACAAAAPwAAPwAAQU5JTQYAAAAAAAAAAABBTk1GagAAAAAAAAAAAD8AAD8AACwBAAJWUDggUgAAALAEAJ0BKkAAQAA+bTaZSSQjIqEiCACADYlpBigH7/idAAhXstlWJj2n15tXQAAA/u8pR/+tTIx9ZD//9g7/9B3/6Dv9qv443wl99Qec/bQgAABBTk1GYAAAAAAAAAAAAD8AAD8AACwBAABWUDggSAAAAJQDAJ0BKkAAQAA+bTKSSQIgAADYlpBigAAnQlfU6eq/N69+btAA/vRRH//7B3//oO//9B3+1X/1VT1+N3AB7OY1L5sSUkIQAA==", "base64")
-async function setRoomAvatar(token, room, body = makePNG(), contentType = "image/png") {
+async function setRoomAvatar(token, room, body = makePNG(), contentType = "image/png", uploadOnly = false) {
 	const resp = await fetch(`${HS}/_matrix/media/v3/upload?filename=avatar`, {
 		method: "POST",
 		headers: { "Content-Type": contentType, Authorization: `Bearer ${token}` },
@@ -119,6 +144,9 @@ async function setRoomAvatar(token, room, body = makePNG(), contentType = "image
 	const { content_uri: mxc } = await resp.json()
 	if (!resp.ok || !mxc) {
 		throw new Error(`avatar upload failed: ${resp.status}`)
+	}
+	if (uploadOnly) {
+		return { mxc, mediaID: mxc.split("/").pop() }
 	}
 	await api(token, "PUT", `/rooms/${encodeURIComponent(room)}/state/m.room.avatar/`, { url: mxc })
 	return mxc
@@ -149,7 +177,8 @@ const small = await mkRoom("Small")
 const big = await mkRoom("Big")
 const untyped = await mkRoom("Untyped avatar")
 const animated = await mkRoom("Animated avatar")
-const allRooms = [small, big, untyped, animated]
+const slowRoom = await mkRoom("Slow avatar")
+const allRooms = [small, big, untyped, animated, slowRoom]
 for (let i = 1; i <= 3; i++) {
 	await send(bob, small, `before login ${i}`)
 }
@@ -199,7 +228,7 @@ let recoveryKey = null
 async function loginAndVerify() {
 	await page.waitForSelector("#mxlogin-username", { timeout: 60000 })
 	await page.fill("#mxlogin-username", USER1)
-	await page.fill("#mxlogin-homeserver-url", HS)
+	await page.fill("#mxlogin-homeserver-url", proxyURL)
 	await page.fill("#mxlogin-password", PASS1)
 	await page.click("button[type=submit]")
 	if (!recoveryKey) {
@@ -288,6 +317,25 @@ await page.evaluate(async mediaID => {
 	}))
 }, brokenID)
 
+// Reloading while an avatar is being downloaded: the download goes away with
+// the old page's worker, and the new page asks for the same avatar. That used
+// to wait for the old download until the service worker gave up after 90
+// seconds, and showed a broken image.
+const slowUpload = await setRoomAvatar(bob, slowRoom, makePNG(), "image/png", true)
+slowMedia.add(slowUpload.mediaID)
+await api(bob, "PUT", `/rooms/${encodeURIComponent(slowRoom)}/state/m.room.avatar/`, { url: slowUpload.mxc })
+await waitFor(async () => slowRequests.length > 0, 30000, "the slow avatar download to start")
+await page.reload()
+const slowMS = await waitFor(() => roomAvatar(page, slowUpload.mediaID), 40000, "avatar after reloading during its download")
+	.catch(() => null)
+const slowType = await roomAvatar(page, slowUpload.mediaID).catch(() => null)
+check(slowMS !== null && slowType && !slowType.includes("svg"),
+	`reloading while an avatar downloads still shows it (${slowMS ?? "-"} ms after reload, ${slowType ?? "not loaded"})`)
+if (slowMS === null || !slowType || slowType.includes("svg")) {
+	console.log(logs.filter(line => line.includes(slowUpload.mediaID)).join("\n"))
+}
+slowMedia.clear()
+
 // Restart with a backlog: more messages than the sync timeline limit in Big.
 await page.close()
 await sleep(2000)
@@ -343,6 +391,7 @@ check(true, "logging in again after logout works (needed the recovery key again,
 
 await browser.close()
 server.close()
+proxy.close()
 if (failures.length) {
 	console.log("\nBrowser log (last 60 lines):")
 	console.log(logs.slice(-60).join("\n"))
@@ -350,3 +399,5 @@ if (failures.length) {
 	process.exit(1)
 }
 console.log("\nSYNAPSE TEST OK")
+// The proxy's keep-alive connections to the homeserver would keep node running.
+process.exit(0)

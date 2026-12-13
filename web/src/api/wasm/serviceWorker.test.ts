@@ -26,6 +26,7 @@ interface ServiceWorkerScope {
 	sliceRange: (hit: Response, range: string) => Promise<Response | null>
 	withAcceptRanges: (hit: Response) => Response
 	shellRoute: (request: Request, scope: string) => { kind: string, key: string } | null
+	fallbackAvatarResponse: (url: URL) => Response | null
 }
 
 const scope = "https://example.invalid/chat/"
@@ -134,3 +135,28 @@ suite("service worker routing", () => {
 		expect(sw.shellRoute(new Request("https://example.invalid/other/index.html"), scope)).toBeNull()
 	})
 })
+
+suite("media service worker fallback avatar", () => {
+	const media = (query: string) => new URL(`https://example.invalid/_gomuks/media/hs/abc?${query}`)
+
+	test("an avatar request the worker didn't answer gets the letter avatar, uncached", async () => {
+		const resp = sw.fallbackAvatarResponse(media("encrypted=false&fallback=%23005f00%3AS&thumbnail=avatar"))!
+		expect(resp.headers.get("Content-Type")).toBe("image/svg+xml")
+		expect(resp.headers.get("Cache-Control")).toBe("no-store")
+		const svg = await resp.text()
+		expect(svg).toContain(`fill="#005f00"`)
+		expect(svg).toContain(">S</text>")
+	})
+
+	test("the character is escaped and an unexpected color isn't put in the markup", async () => {
+		const svg = await sw.fallbackAvatarResponse(media(`fallback=${encodeURIComponent(`red" onload="x:<`)}`))!.text()
+		expect(svg).not.toContain("onload")
+		expect(svg).toContain(`fill="#808080"`)
+		expect(svg).toContain(">&lt;</text>")
+	})
+
+	test("media that isn't an avatar gets no fallback", () => {
+		expect(sw.fallbackAvatarResponse(media("encrypted=false"))).toBeNull()
+	})
+})
+
