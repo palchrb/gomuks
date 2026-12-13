@@ -159,4 +159,3 @@ suite("media service worker fallback avatar", () => {
 		expect(sw.fallbackAvatarResponse(media("encrypted=false"))).toBeNull()
 	})
 })
-
