@@ -360,6 +360,15 @@ async function serveFromCache(request) {
 		await cache.delete(cacheKey)
 		hit = undefined
 	}
+	if (hit && new URL(cacheKey).searchParams.get("thumbnail") === "avatar" && hit.headers.has("Content-Disposition")) {
+		// An avatar thumbnail that couldn't be generated: an older version
+		// stored the original file instead (only that one has a disposition),
+		// which is often something the browser can't show, so the avatar
+		// stayed broken. Ask again, which now gives the fallback avatar.
+		console.log("Discarding cached full-size file for avatar", request.url)
+		await cache.delete(cacheKey)
+		hit = undefined
+	}
 	if (!hit) {
 		await requestAndWaitForMedia(request.url)
 		// Re-open: the worker may have recreated the cache in the meantime.

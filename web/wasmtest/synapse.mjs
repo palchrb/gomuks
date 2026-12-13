@@ -1,7 +1,7 @@
 // Logged-in test of the wasm build against a real homeserver: login, live
 // sync, sending, catch-up after a restart (including a room with more new
-// messages than the sync timeline limit), a room avatar that isn't cached yet
-// when the app starts, and logout.
+// messages than the sync timeline limit), room avatars (one not cached yet
+// when the app starts, one that isn't an image), and logout.
 //
 // Needs a Synapse with registration_shared_secret set; fresh users are
 // registered for every run:
@@ -107,11 +107,11 @@ function makePNG() {
 		chunk("IHDR", ihdr), chunk("IDAT", pixels), chunk("IEND", Buffer.alloc(0)),
 	])
 }
-async function setRoomAvatar(token, room) {
+async function setRoomAvatar(token, room, body = makePNG()) {
 	const resp = await fetch(`${HS}/_matrix/media/v3/upload?filename=avatar.png`, {
 		method: "POST",
 		headers: { "Content-Type": "image/png", Authorization: `Bearer ${token}` },
-		body: makePNG(),
+		body,
 	})
 	const { content_uri: mxc } = await resp.json()
 	if (!resp.ok || !mxc) {
@@ -237,20 +237,38 @@ check(s2.unread === 0, `own message clears unread (got ${s2.unread})`)
 // A room avatar the app has in its saved room list but not in its media
 // cache has to be downloaded again after a restart, through the service
 // worker and the wasm worker, and not come out as a broken image.
-const avatarMXC = await setRoomAvatar(bob, small)
-const avatarID = avatarMXC.split("/").pop()
-const avatarImage = page => page.evaluate(async mediaID => {
+// An avatar that can't be decoded gets the fallback avatar, the same as the
+// server build gives it, not the file itself in an <img> (a broken image).
+const roomAvatar = (page, mediaID) => page.evaluate(async mediaID => {
 	const img = [...document.querySelectorAll("img.room-avatar")].find(el => el.src.includes(mediaID))
 	if (!img?.complete || !img.naturalWidth) {
 		return null
 	}
 	const resp = await fetch(img.src)
 	return resp.ok ? resp.headers.get("Content-Type") : null
-}, avatarID)
+}, mediaID)
+const avatarID = (await setRoomAvatar(bob, small)).split("/").pop()
+const avatarImage = page => roomAvatar(page, avatarID)
+const brokenID = (await setRoomAvatar(bob, big, Buffer.from("this is not an image"))).split("/").pop()
 await waitFor(() => avatarImage(page), 30000, "room avatar before the restart")
-// Give the room list time to reach IndexedDB, then forget the media.
+const brokenMS = await waitFor(() => roomAvatar(page, brokenID), 30000, "undecodable room avatar").catch(() => null)
+const brokenType = await roomAvatar(page, brokenID).catch(() => null)
+check(brokenMS !== null && brokenType?.includes("svg"),
+	`undecodable room avatar shows the fallback avatar (${brokenType ?? "broken image"})`)
+// Give the room list time to reach IndexedDB, then forget the media. For the
+// undecodable avatar, leave what an older version stored for it: the file
+// itself, with a Content-Disposition, which must be replaced.
 await sleep(3000)
-await page.evaluate(() => caches.delete("wasmuks-media-v1"))
+await page.evaluate(async mediaID => {
+	await caches.delete("wasmuks-media-v1")
+	const img = [...document.querySelectorAll("img.room-avatar")].find(el => el.src.includes(mediaID))
+	const key = new URL(img.src)
+	key.search = "?thumbnail=avatar"
+	const cache = await caches.open("wasmuks-media-v1")
+	await cache.put(key.href, new Response("this is not an image", {
+		headers: { "Content-Type": "image/png", "Content-Disposition": "inline; filename=avatar.png" },
+	}))
+}, brokenID)
 
 // Restart with a backlog: more messages than the sync timeline limit in Big.
 await page.close()
@@ -278,6 +296,10 @@ const avatarMS = await waitFor(() => avatarImage(page), 30000, "room avatar afte
 const avatarType = await avatarImage(page).catch(() => null)
 check(avatarMS !== null && avatarType && !avatarType.includes("svg"),
 	`uncached room avatar loads after a restart (${avatarMS ?? "-"} ms, ${avatarType ?? "not loaded"})`)
+const storedType = await waitFor(() => roomAvatar(page, brokenID), 30000, "undecodable avatar after the restart")
+	.then(() => roomAvatar(page, brokenID)).catch(() => null)
+check(storedType?.includes("svg"),
+	`a stored full-size file for an undecodable avatar is replaced by the fallback (${storedType ?? "broken image"})`)
 const bigState = await roomState(page, big)
 const smallState = await roomState(page, small)
 console.log(`     Big: ${BIG} new, unread shown ${bigState.unread}; Small: 5 new, unread shown ${smallState.unread}`)

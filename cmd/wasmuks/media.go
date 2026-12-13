@@ -336,15 +336,26 @@ func realJSDownloadCallback(ctx context.Context, path, rawQuery string, callback
 		cacheEntry.ContentDisposition(),
 		map[string]string{"filename": cacheEntry.FileName},
 	)
-	if useThumbnail && strings.HasPrefix(contentType, "image/") {
+	if useThumbnail {
 		thumbnail, thumbnailType, err := gomuks.MakeAvatarThumbnail(data, cmp.Or(gmx.Config.Media.ThumbnailSize, 120))
 		if err != nil {
-			log.Warn().Err(err).Msg("Failed to generate avatar thumbnail, serving full image")
+			// The server build answers with the fallback avatar here. Serving
+			// the file itself instead put something in an <img> that the
+			// browser often can't show either, and the service worker kept
+			// that broken image for good.
+			log.Warn().Err(err).Str("content_type", contentType).Msg("Failed to generate avatar thumbnail")
+			if fallback != "" {
+				return
+			}
 		} else {
 			data = thumbnail
 			contentType = thumbnailType
 			contentDisposition = ""
 		}
+	} else if fallback != "" && !isAllowedAvatarMime(contentType) {
+		// Same check as the server build makes for an avatar.
+		log.Warn().Str("content_type", contentType).Msg("Unsupported avatar media type")
+		return
 	}
 	buf := js.Global().Get("Uint8Array").New(len(data))
 	js.CopyBytesToJS(buf, data)
@@ -445,4 +456,15 @@ func uploadMediaFromReader(
 		return nil, fmt.Errorf("failed to read media: %w", err)
 	}
 	return uploadMedia(ctx, params, uploadExtras{}, payload, nil)
+}
+
+// isAllowedAvatarMime is the list the server build accepts for an avatar
+// (isAllowedAvatarMime in pkg/gomuks/mediadownload.go).
+func isAllowedAvatarMime(mime string) bool {
+	switch mime {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	default:
+		return false
+	}
 }
