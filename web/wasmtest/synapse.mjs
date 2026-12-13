@@ -1,11 +1,13 @@
 // Logged-in test of the wasm build against a real homeserver: login, live
 // sync, sending, catch-up after a restart (including a room with more new
-// messages than the sync timeline limit), and logout.
+// messages than the sync timeline limit), a room avatar that isn't cached yet
+// when the app starts, and logout.
 //
 // Needs a Synapse with registration_shared_secret set; fresh users are
 // registered for every run:
 //   HS_URL=http://127.0.0.1:8008 REG_SECRET=... node synapse.mjs [path/to/web/dist]
 import crypto from "node:crypto"
+import zlib from "node:zlib"
 import http from "node:http"
 import fs from "node:fs"
 import path from "node:path"
@@ -68,6 +70,56 @@ const send = (token, room, body) =>
 	api(token, "PUT", `/rooms/${encodeURIComponent(room)}/send/m.room.message/t${Date.now()}-${txn++}`, {
 		msgtype: "m.text", body,
 	})
+
+// A 16x16 solid PNG, built here so the test needs no image file.
+function makePNG() {
+	const crcTable = Array.from({ length: 256 }, (_, n) => {
+		let c = n
+		for (let k = 0; k < 8; k++) {
+			c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+		}
+		return c >>> 0
+	})
+	const crc = buf => {
+		let c = 0xffffffff
+		for (const b of buf) {
+			c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8)
+		}
+		return (c ^ 0xffffffff) >>> 0
+	}
+	const chunk = (type, data) => {
+		const len = Buffer.alloc(4)
+		len.writeUInt32BE(data.length)
+		const body = Buffer.concat([Buffer.from(type), data])
+		const sum = Buffer.alloc(4)
+		sum.writeUInt32BE(crc(body))
+		return Buffer.concat([len, body, sum])
+	}
+	const size = 16
+	const ihdr = Buffer.alloc(13)
+	ihdr.writeUInt32BE(size, 0)
+	ihdr.writeUInt32BE(size, 4)
+	ihdr.set([8, 2, 0, 0, 0], 8)
+	const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(size * 3, 0x40)])
+	const pixels = zlib.deflateSync(Buffer.concat(Array(size).fill(row)))
+	return Buffer.concat([
+		Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+		chunk("IHDR", ihdr), chunk("IDAT", pixels), chunk("IEND", Buffer.alloc(0)),
+	])
+}
+async function setRoomAvatar(token, room) {
+	const resp = await fetch(`${HS}/_matrix/media/v3/upload?filename=avatar.png`, {
+		method: "POST",
+		headers: { "Content-Type": "image/png", Authorization: `Bearer ${token}` },
+		body: makePNG(),
+	})
+	const { content_uri: mxc } = await resp.json()
+	if (!resp.ok || !mxc) {
+		throw new Error(`avatar upload failed: ${resp.status}`)
+	}
+	await api(token, "PUT", `/rooms/${encodeURIComponent(room)}/state/m.room.avatar/`, { url: mxc })
+	return mxc
+}
 
 const runID = Date.now().toString(36)
 async function register(localpart, password) {
@@ -182,6 +234,24 @@ await sleep(1000)
 const s2 = await roomState(page, small)
 check(s2.unread === 0, `own message clears unread (got ${s2.unread})`)
 
+// A room avatar the app has in its saved room list but not in its media
+// cache has to be downloaded again after a restart, through the service
+// worker and the wasm worker, and not come out as a broken image.
+const avatarMXC = await setRoomAvatar(bob, small)
+const avatarID = avatarMXC.split("/").pop()
+const avatarImage = page => page.evaluate(async mediaID => {
+	const img = [...document.querySelectorAll("img.room-avatar")].find(el => el.src.includes(mediaID))
+	if (!img?.complete || !img.naturalWidth) {
+		return null
+	}
+	const resp = await fetch(img.src)
+	return resp.ok ? resp.headers.get("Content-Type") : null
+}, avatarID)
+await waitFor(() => avatarImage(page), 30000, "room avatar before the restart")
+// Give the room list time to reach IndexedDB, then forget the media.
+await sleep(3000)
+await page.evaluate(() => caches.delete("wasmuks-media-v1"))
+
 // Restart with a backlog: more messages than the sync timeline limit in Big.
 await page.close()
 await sleep(2000)
@@ -204,6 +274,10 @@ const listMS = Date.now() - openStart
 await waitFor(async () => (await roomState(page, big))?.preview === `backlog ${BIG}`, 60000, "catch-up")
 const catchupMS = Date.now() - openStart
 check(true, `after restart: room list in ${listMS} ms, caught up in ${catchupMS} ms`)
+const avatarMS = await waitFor(() => avatarImage(page), 30000, "room avatar after the restart").catch(() => null)
+const avatarType = await avatarImage(page).catch(() => null)
+check(avatarMS !== null && avatarType && !avatarType.includes("svg"),
+	`uncached room avatar loads after a restart (${avatarMS ?? "-"} ms, ${avatarType ?? "not loaded"})`)
 const bigState = await roomState(page, big)
 const smallState = await roomState(page, small)
 console.log(`     Big: ${BIG} new, unread shown ${bigState.unread}; Small: 5 new, unread shown ${smallState.unread}`)
