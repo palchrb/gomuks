@@ -12,7 +12,7 @@ ARG NODE_VERSION=24
 # for every target architecture, so build them natively instead of under
 # QEMU emulation when producing arm64 images.
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS wasm
-RUN apk add --no-cache git
+RUN apk add --no-cache git patch
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
